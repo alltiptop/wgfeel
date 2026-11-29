@@ -1,4 +1,5 @@
 use crate::{MAX_DATAGRAM_SIZE, framing};
+use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacket};
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
@@ -38,32 +39,29 @@ pub(super) fn frames(
 ) -> impl Iterator<Item = Vec<u8>> + '_ {
     wire.chunks(CHUNK).enumerate().map(move |(index, chunk)| {
         let len = HEADER + chunk.len();
-        let mut ip = vec![0; len];
-        ip[0] = 0x45;
-        ip[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-        ip[6] = 0x40;
-        ip[8] = 64;
-        ip[9] = 17;
-        ip[12..16].copy_from_slice(&source.octets());
-        ip[16..20].copy_from_slice(&destination.octets());
-        let checksum = framing::finish(framing::sum(&ip[..20]));
-        ip[10..12].copy_from_slice(&checksum.to_be_bytes());
-        ip[20..22].copy_from_slice(&PORT.to_be_bytes());
-        ip[22..24].copy_from_slice(&PORT.to_be_bytes());
-        ip[24..26].copy_from_slice(&((len - 20) as u16).to_be_bytes());
-        ip[28..36].copy_from_slice(MAGIC);
-        ip[36..44].copy_from_slice(&sequence.to_be_bytes());
-        ip[44..46].copy_from_slice(&(wire.len() as u16).to_be_bytes());
-        ip[46..48].copy_from_slice(&((index * CHUNK) as u16).to_be_bytes());
-        ip[HEADER..].copy_from_slice(chunk);
-        let checksum = framing::finish(udp_sum(&ip));
-        ip[26..28].copy_from_slice(&if checksum == 0 { u16::MAX } else { checksum }.to_be_bytes());
-        ip
+        let mut bytes = vec![0; len];
+        let mut ip = Ipv4Packet::new_unchecked(&mut bytes);
+        Ipv4Repr {
+            src_addr: source,
+            dst_addr: destination,
+            next_header: IpProtocol::Udp,
+            payload_len: len - 20,
+            hop_limit: 64,
+        }
+        .emit(&mut ip, &Default::default());
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        udp.set_src_port(PORT);
+        udp.set_dst_port(PORT);
+        udp.set_len((len - 20) as u16);
+        let body = udp.payload_mut();
+        body[..8].copy_from_slice(MAGIC);
+        body[8..16].copy_from_slice(&sequence.to_be_bytes());
+        body[16..18].copy_from_slice(&(wire.len() as u16).to_be_bytes());
+        body[18..20].copy_from_slice(&((index * CHUNK) as u16).to_be_bytes());
+        body[20..].copy_from_slice(chunk);
+        udp.fill_checksum(&source.into(), &destination.into());
+        bytes
     })
-}
-
-fn udp_sum(ip: &[u8]) -> u32 {
-    framing::sum(&ip[12..20]) + 17 + (ip.len() - 20) as u32 + framing::sum(&ip[20..])
 }
 
 struct Fragment<'a> {
@@ -73,40 +71,41 @@ struct Fragment<'a> {
     data: &'a [u8],
 }
 
-fn fragment(ip: &[u8]) -> Option<Fragment<'_>> {
-    if !(HEADER + 1..=HEADER + CHUNK).contains(&ip.len())
-        || ip[0] != 0x45
-        || ip[6..8] != [0x40, 0]
-        || ip[8] == 0
-        || ip[9] != 17
-        || usize::from(u16::from_be_bytes(ip[2..4].try_into().ok()?)) != ip.len()
-        || framing::finish(framing::sum(&ip[..20])) != 0
-        || ip[20..22] != PORT.to_be_bytes()
-        || ip[22..24] != PORT.to_be_bytes()
-        || usize::from(u16::from_be_bytes(ip[24..26].try_into().ok()?)) != ip.len() - 20
-        || ip[26..28] == [0, 0]
-        || framing::finish(udp_sum(ip)) != 0
-        || ip[28..36] != *MAGIC
-        || ip[12..16] == ip[16..20]
-        || !wgfeel_core::pair_transport_address(Ipv4Addr::from(
-            <[u8; 4]>::try_from(&ip[12..16]).ok()?,
-        ))
-        || !wgfeel_core::pair_transport_address(Ipv4Addr::from(
-            <[u8; 4]>::try_from(&ip[16..20]).ok()?,
-        ))
+fn fragment(bytes: &[u8]) -> Option<Fragment<'_>> {
+    let ip = Ipv4Packet::new_checked(bytes).ok()?;
+    if !(HEADER + 1..=HEADER + CHUNK).contains(&bytes.len())
+        || bytes[0] != 0x45
+        || bytes[6..8] != [0x40, 0]
+        || usize::from(ip.total_len()) != bytes.len()
+        || ip.hop_limit() == 0
+        || ip.next_header() != IpProtocol::Udp
+        || !ip.verify_checksum()
+        || ip.src_addr() == ip.dst_addr()
+        || !wgfeel_core::pair_transport_address(ip.src_addr())
+        || !wgfeel_core::pair_transport_address(ip.dst_addr())
     {
         return None;
     }
-    let total = usize::from(u16::from_be_bytes(ip[44..46].try_into().ok()?));
-    let offset = usize::from(u16::from_be_bytes(ip[46..48].try_into().ok()?));
+    let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+    if udp.src_port() != PORT
+        || udp.dst_port() != PORT
+        || usize::from(udp.len()) != ip.payload().len()
+        || udp.checksum() == 0
+        || !udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into())
+    {
+        return None;
+    }
+    let body = udp.payload().strip_prefix(MAGIC)?;
+    let total = usize::from(u16::from_be_bytes(body[8..10].try_into().ok()?));
+    let offset = usize::from(u16::from_be_bytes(body[10..12].try_into().ok()?));
+    let data = &body[12..];
     if !(32..=MAX_DATAGRAM_SIZE).contains(&total)
         || !matches!(offset, 0 | CHUNK)
         || offset >= total
-        || ip.len() - HEADER != CHUNK.min(total - offset)
+        || data.len() != CHUNK.min(total - offset)
     {
         return None;
     }
-    let data = &ip[HEADER..];
     if offset == 0 {
         if total <= CHUNK {
             framing::datagram(data).ok()?;
@@ -115,7 +114,7 @@ fn fragment(ip: &[u8]) -> Option<Fragment<'_>> {
         }
     }
     Some(Fragment {
-        id: u64::from_be_bytes(ip[36..44].try_into().ok()?),
+        id: u64::from_be_bytes(body[..8].try_into().ok()?),
         total,
         offset,
         data,

@@ -1,7 +1,7 @@
 use super::wire::{Receiver, frames};
 use crate::{
     ContextConfig, ContextId, DatagramEvent, Gateway, Limits, PacketBytes, PeerConfig, PeerId,
-    forwarding::authorize_routed, framing,
+    forwarding::authorize_routed,
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -156,7 +156,7 @@ fn both_entries_observe_the_same_inner_data_ciphertext_after_removing_owned_laye
     ip[12..20].copy_from_slice(&[172, 21, 0, 1, 172, 21, 0, 2]);
     ip[20..24].copy_from_slice(&[0x40, 0, 0x40, 1]);
     ip[24..26].copy_from_slice(&(len - 20).to_be_bytes());
-    let sum = framing::finish(framing::sum(&ip[..20]));
+    let sum = gotatun::packet::checksum_ipv4_with_skip(&ip[..20]);
     ip[10..12].copy_from_slice(&sum.to_be_bytes());
     ip[28..].copy_from_slice(message);
     let original = phone.encrypt(&device("laptop"), &ip);

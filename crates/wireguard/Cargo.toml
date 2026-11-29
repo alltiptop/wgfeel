@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 wgfeel-core.workspace = true
 gotatun.workspace = true
+smoltcp.workspace = true
 # Enforce the approved provider's minimum version and non-FIPS feature.
 aws-lc-rs.workspace = true
 zeroize.workspace = true

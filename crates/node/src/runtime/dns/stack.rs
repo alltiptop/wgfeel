@@ -2,58 +2,15 @@
 use super::resolver::MAX_MESSAGE;
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
-    phy::{self, DeviceCapabilities, Medium},
     socket::{tcp, udp},
     time::Instant,
     wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint},
 };
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
 use wgfeel_core::{DNS_IPV4, DNS_IPV6};
-use zeroize::Zeroizing;
+use wgfeel_protocol::device::{MAX_PACKET_QUEUE, MTU, PacketDevice};
 
-const QUEUE: usize = 16;
 const TCP_SOCKETS: usize = 4;
-const MTU: usize = 1280;
-
-pub(super) struct Packets {
-    pub ingress: VecDeque<Zeroizing<Vec<u8>>>,
-    pub egress: VecDeque<Zeroizing<Vec<u8>>>,
-}
-pub(super) struct Rx(Zeroizing<Vec<u8>>);
-pub(super) struct Tx<'a>(&'a mut VecDeque<Zeroizing<Vec<u8>>>);
-impl phy::RxToken for Rx {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
-    }
-}
-impl phy::TxToken for Tx<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut packet = Zeroizing::new(vec![0; len]);
-        let result = f(&mut packet);
-        self.0.push_back(packet);
-        result
-    }
-}
-impl phy::Device for Packets {
-    type RxToken<'a> = Rx;
-    type TxToken<'a> = Tx<'a>;
-    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
-        if self.egress.len() >= QUEUE {
-            return None;
-        }
-        Some((Rx(self.ingress.pop_front()?), Tx(&mut self.egress)))
-    }
-    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        (self.egress.len() < QUEUE).then_some(Tx(&mut self.egress))
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
-        caps.max_burst_size = Some(QUEUE);
-        caps
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum Target {
@@ -85,17 +42,14 @@ pub(super) struct Stack {
     sockets: SocketSet<'static>,
     udp: SocketHandle,
     streams: Vec<Stream>,
-    pub packets: Packets,
+    pub packets: PacketDevice,
 }
 fn clock(now: Duration) -> Instant {
     Instant::from_micros(now.as_micros().min((i64::MAX / 2) as u128) as i64)
 }
 impl Stack {
     pub fn new(seed: u64) -> Self {
-        let mut packets = Packets {
-            ingress: VecDeque::new(),
-            egress: VecDeque::new(),
-        };
+        let mut packets = PacketDevice::default();
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = seed;
         let mut interface = Interface::new(config, &mut packets, Instant::ZERO);
@@ -118,8 +72,8 @@ impl Stack {
         let mut sockets = SocketSet::new(Vec::new());
         let buffer = || {
             udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; QUEUE],
-                vec![0; QUEUE * MTU],
+                vec![udp::PacketMetadata::EMPTY; MAX_PACKET_QUEUE],
+                vec![0; MAX_PACKET_QUEUE * MTU],
             )
         };
         let mut udp = udp::Socket::new(buffer(), buffer());
@@ -153,11 +107,7 @@ impl Stack {
         }
     }
     pub fn receive(&mut self, bytes: &[u8]) {
-        if bytes.len() <= MTU && self.packets.ingress.len() < QUEUE {
-            self.packets
-                .ingress
-                .push_back(Zeroizing::new(bytes.to_vec()));
-        }
+        let _ = self.packets.enqueue(bytes);
     }
     pub fn poll(&mut self, now: Duration) -> Vec<Request> {
         let time = clock(now);
@@ -182,7 +132,7 @@ impl Stack {
             }
         }
         self.interface.poll_maintenance(time);
-        for _ in 0..QUEUE {
+        for _ in 0..MAX_PACKET_QUEUE {
             self.interface
                 .poll_ingress_single(time, &mut self.packets, &mut self.sockets);
         }

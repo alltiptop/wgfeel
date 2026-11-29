@@ -2,7 +2,7 @@
 #[path = "local_workers/remote.rs"]
 mod remote;
 use gotatun::{
-    noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
+    noise::TunnResult,
     packet::Packet,
     x25519::{PublicKey, StaticSecret},
 };
@@ -16,7 +16,6 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     process::ExitCode,
-    sync::Arc,
     time::{Duration, Instant},
 };
 use wgfeel_core::{
@@ -85,68 +84,20 @@ fn server() -> SocketAddr {
     "198.51.100.1:51820".parse().unwrap()
 }
 
-struct Client {
-    context: ContextId,
-    peer: PeerId,
-    address: SocketAddr,
-    engine: Tunn,
-    limiter: Arc<RateLimiter>,
-}
+#[path = "support/peer.rs"]
+mod test_peer;
+use test_peer::TestPeer as Client;
+
 impl Client {
     fn new(net: &str, name: &str, key: u8, server_key: u8) -> Self {
-        let secret = StaticSecret::from(seed(key));
-        let limiter = Arc::new(RateLimiter::new(&PublicKey::from(&secret), 100));
-        Self {
-            context: context(net),
-            peer: peer(name),
-            address: SocketAddr::from((Ipv4Addr::new(198, 51, 100, key), 40000 + u16::from(key))),
-            engine: Tunn::new(
-                secret,
-                PublicKey::from(*public(server_key).as_bytes()),
-                None,
-                None,
-                IndexTable::from_os_rng(),
-                Arc::clone(&limiter),
-            ),
-            limiter,
-        }
-    }
-    fn initiate(&mut self) -> Vec<u8> {
-        self.engine
-            .format_handshake_initiation(false)
-            .unwrap()
-            .into_bytes()
-            .as_ref()
-            .to_vec()
-    }
-    fn encrypt(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.engine
-            .encapsulate_with_session(Packet::copy_from(bytes))
-            .unwrap()
-            .into_bytes()
-            .as_ref()
-            .to_vec()
-    }
-    fn receive(&mut self, source: SocketAddr, bytes: &[u8]) -> TunnResult {
-        self.limiter.try_reset_count();
-        let packet = self
-            .limiter
-            .verify_packet(source, Packet::copy_from(bytes))
-            .unwrap();
-        self.engine.handle_incoming_packet(packet)
-    }
-    fn assert_plaintext(&mut self, source: SocketAddr, encrypted: &[u8], expected: &[u8]) {
-        let TunnResult::WriteToTunnel(packet) = self.receive(source, encrypted) else {
-            panic!("destination did not authenticate forwarded bytes");
-        };
-        assert!(packet.as_ref().len() >= expected.len());
-        assert!(packet.as_ref().len() - expected.len() <= 15);
-        assert_eq!(&packet.as_ref()[..expected.len()], expected);
-        assert!(
-            packet.as_ref()[expected.len()..]
-                .iter()
-                .all(|byte| *byte == 0)
-        );
+        Self::with_keys(
+            context(net),
+            peer(name),
+            key,
+            seed(key),
+            *public(server_key).as_bytes(),
+            None,
+        )
     }
 }
 
@@ -460,16 +411,13 @@ fn external_profile(id: &wgfeel_core::EgressId, owner: &NodeId) -> wgfeel_core::
 
 fn establish_provider(fixture: &mut Fixture, egress: &wgfeel_core::EgressId) -> Client {
     let external = ContextId::External(egress.clone());
-    let mut provider = Client::new("unused", "provider", 51, 50);
-    provider.context = external.clone();
-    provider.peer = PeerId::Provider;
-    provider.engine = Tunn::new(
-        StaticSecret::from(seed(51)),
-        PublicKey::from(*public(50).as_bytes()),
+    let mut provider = Client::with_keys(
+        external.clone(),
+        PeerId::Provider,
+        51,
+        seed(51),
+        *public(50).as_bytes(),
         Some(seed(52)),
-        None,
-        IndexTable::from_os_rng(),
-        Arc::clone(&provider.limiter),
     );
     assert!(fixture.gateway.provider_authenticated(egress).is_none());
     let hello = provider.initiate();
@@ -795,6 +743,37 @@ fn projection_pins_and_exact_local_keys_are_required_before_workers_start() {
         &worker.context,
         ContextId::Service | ContextId::Gateway
     ) || worker.context == context("alpha")));
+}
+
+fn established_device_endpoint_rejects_initiations_intended_for_its_sibling() {
+    let mut f = Fixture::new(Policy::new(vec![], both("alpha"), vec![]), &["alpha"]);
+    f.establish(0);
+    let known = f.clients[0].address;
+    let mut sibling = Client::new("alpha", "first", 23, 24);
+    let mut unrelated = Client::new("alpha", "other", 57, 24);
+    let destination = gotatun::noise::rate_limiter::RateLimiter::new(
+        &PublicKey::from(*public(24).as_bytes()),
+        100,
+    );
+    for initiation in [sibling.initiate(), unrelated.initiate()] {
+        assert!(
+            destination
+                .verify_packet(known, Packet::copy_from(&initiation))
+                .is_ok()
+        );
+        assert!(matches!(
+            f.gateway.receive_datagram(known, &initiation),
+            Err(LocalError::Worker(WorkerError::WireGuard(
+                WireGuardError::Protocol
+            )))
+        ));
+        assert_eq!(
+            f.gateway
+                .endpoint(&context("alpha"), &peer("first"))
+                .unwrap(),
+            Some(known)
+        );
+    }
 }
 
 fn overlapping_tenants_forward_ipv4_ipv6_only_to_their_own_device_with_one_hop() {
@@ -1614,6 +1593,7 @@ fn main() -> ExitCode {
         remote_egress_requires_typed_inner_wireguard_bound_to_the_authenticated_home_and_owner,
         native_provider_psk_isolated_from_public_udp_and_round_trips_user_translation,
         projection_pins_and_exact_local_keys_are_required_before_workers_start,
+        established_device_endpoint_rejects_initiations_intended_for_its_sibling,
         overlapping_tenants_forward_ipv4_ipv6_only_to_their_own_device_with_one_hop,
         directional_grants_global_denies_and_ambiguous_remote_addresses_survive_worker_boundary,
         unavailable_nonlocal_and_invalid_packets_drop_without_a_later_payload_queue,

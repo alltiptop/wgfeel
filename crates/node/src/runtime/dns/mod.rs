@@ -65,7 +65,7 @@ impl Runtime {
         // Separate tenant queues: a busy crypto worker cannot block other users.
         for tenant in self.tenants.values_mut() {
             for _ in 0..16 {
-                let Some(bytes) = tenant.stack.packets.egress.front() else {
+                let Some(bytes) = tenant.stack.packets.next_packet() else {
                     break;
                 };
                 let source =
@@ -78,7 +78,7 @@ impl Runtime {
                 {
                     break;
                 }
-                tenant.stack.packets.egress.pop_front();
+                tenant.stack.packets.take_packet();
             }
         }
     }

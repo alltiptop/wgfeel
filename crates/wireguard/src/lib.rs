@@ -1,9 +1,8 @@
 //! WireGuard packet integration using GotaTun and the approved AWS-LC backend.
 //!
 //! Routing metadata is untrusted until engine authentication. Plaintext events
-//! authenticate the peer; the projection-bound local entry additionally checks
-//! source-IP ownership and identity ACLs. The worker LocalGateway applies that
-//! same policy in the trusted supervisor around isolated cryptographic workers.
+//! authenticate the peer. LocalGateway checks source-IP ownership and identity
+//! ACLs in the trusted supervisor around isolated cryptographic workers.
 //! UDP transport accepts a caller-owned socket and never injects inner IP into
 //! the host network stack.
 

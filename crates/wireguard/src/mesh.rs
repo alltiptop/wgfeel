@@ -784,16 +784,6 @@ fn has(bits: &[u8; BITS], index: usize) -> bool {
 fn set(bits: &mut [u8; BITS], index: usize) {
     bits[index / 8] |= 1 << (index % 8);
 }
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = bytes
-        .chunks(2)
-        .map(|part| u32::from(u16::from_be_bytes([part[0], *part.get(1).unwrap_or(&0)])))
-        .sum::<u32>();
-    while sum > 65535 {
-        sum = (sum & 65535) + (sum >> 16);
-    }
-    !(sum as u16)
-}
 fn encode(generation: u64, kind: u8, body: &[u8]) -> PacketBytes {
     encode_with_ttl(generation, kind, body, 64)
 }
@@ -810,7 +800,7 @@ fn encode_with_ttl(generation: u64, kind: u8, body: &[u8], ttl: u8) -> PacketByt
     packet.extend_from_slice(body);
     let length = packet.len() as u16;
     packet[2..4].copy_from_slice(&length.to_be_bytes());
-    let check = checksum(&packet[..20]);
+    let check = !smoltcp::wire::checksum::data(&packet[..20]);
     packet[10..12].copy_from_slice(&check.to_be_bytes());
     PacketBytes(packet)
 }
@@ -825,7 +815,7 @@ fn decode(packet: &[u8]) -> Option<(u64, u8, &[u8])> {
         || packet[9] != 253
         || packet[6..8] != [0, 0]
         || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
-        || checksum(&packet[..20]) != 0
+        || smoltcp::wire::checksum::data(&packet[..20]) != u16::MAX
         || packet[12..20] != [10, 254, 0, 1, 10, 254, 0, 1]
         || &packet[20..25] != MAGIC
     {

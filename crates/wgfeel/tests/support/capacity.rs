@@ -91,7 +91,7 @@ fn workload(count: u16) {
         1 << 30,
         "run in an isolated 1 GiB scope"
     );
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let (initial, tenants) = projection(count, 1);
     let (next, _) = projection(count, 2);
     Store::initialize(&directory.state())

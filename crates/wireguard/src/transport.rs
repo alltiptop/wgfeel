@@ -1,6 +1,6 @@
 use crate::{
-    ContextId, DatagramEvent, ForwardError, Gateway, MAX_DATAGRAM_SIZE, PacketBytes, PeerId,
-    UdpListener, WireGuardError,
+    ContextId, DatagramEvent, Gateway, MAX_DATAGRAM_SIZE, PacketBytes, PeerId, UdpListener,
+    WireGuardError,
 };
 use std::{
     fmt, io,
@@ -12,7 +12,6 @@ pub enum TransportError {
     Io,
     NotNetwork,
     WireGuard(WireGuardError),
-    Forward(ForwardError),
 }
 
 impl fmt::Display for TransportError {
@@ -60,56 +59,10 @@ impl UdpTransport {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
-    /// Consume at most one encrypted datagram through local forwarding policy.
-    /// Successful output is encrypted; this path never emits plaintext to callers.
-    pub fn poll_local(&self, gateway: &mut Gateway) -> Result<Option<UdpEvent>, TransportError> {
-        if gateway.projection().is_none() {
-            return Err(TransportError::Forward(ForwardError::MissingProjection));
-        }
-        gateway.broadcast_first = !gateway.broadcast_first;
-        if gateway.broadcast_first
-            && let Some(event) = gateway
-                .drain_local_broadcast()
-                .map_err(TransportError::Forward)?
-        {
-            return self.output(Some(event));
-        }
-        let ingress = self.poll_with(|source, bytes| {
-            match gateway
-                .receive_local_datagram(source, bytes)
-                .map_err(TransportError::Forward)?
-            {
-                // Keep the public transport boundary encrypted-only even if a
-                // future forwarding change accidentally returns a raw event.
-                Some(DatagramEvent::Plaintext { .. }) => {
-                    Err(TransportError::Forward(ForwardError::Denied))
-                }
-                event => Ok(event),
-            }
-        })?;
-        if ingress.is_some() {
-            return Ok(ingress);
-        }
-        let continued = gateway
-            .drain_local_broadcast()
-            .map_err(TransportError::Forward)?;
-        self.output(continued)
-    }
     /// Consume at most one datagram. Encrypted responses use this same socket;
     /// authenticated inner bytes go only to the caller. None can mean either
     /// an empty socket or a consumed packet with no output (e.g. a keepalive).
     pub fn poll(&self, gateway: &mut Gateway) -> Result<Option<UdpEvent>, TransportError> {
-        self.poll_with(|source, bytes| {
-            gateway
-                .receive_datagram(source, bytes)
-                .map_err(TransportError::WireGuard)
-        })
-    }
-
-    fn poll_with(
-        &self,
-        receive: impl FnOnce(SocketAddr, &[u8]) -> Result<Option<DatagramEvent>, TransportError>,
-    ) -> Result<Option<UdpEvent>, TransportError> {
         // A truncated oversized UDP datagram still fills MAX+1, making it
         // distinguishable from any permitted packet before engine admission.
         let mut buffer = [0; MAX_DATAGRAM_SIZE + 1];
@@ -121,9 +74,9 @@ impl UdpTransport {
         if length > MAX_DATAGRAM_SIZE {
             return Err(TransportError::WireGuard(WireGuardError::PacketTooLarge));
         }
-        self.output(receive(source, &buffer[..length])?)
-    }
-    fn output(&self, event: Option<DatagramEvent>) -> Result<Option<UdpEvent>, TransportError> {
+        let event = gateway
+            .receive_datagram(source, &buffer[..length])
+            .map_err(TransportError::WireGuard)?;
         match event {
             None => Ok(None),
             Some(DatagramEvent::Plaintext {

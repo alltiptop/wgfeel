@@ -146,7 +146,7 @@ impl LocalGateway {
                 .flatten()
                 .is_some()
         };
-        let (mut targets, last) = job.scan.next(&self.projection, online, true, now);
+        let (mut targets, last) = job.scan.next(&self.projection, online, now);
         let exhausted =
             self.broadcast_limits
                 .charge_batch(job.scan.source.network(), &mut targets, now);

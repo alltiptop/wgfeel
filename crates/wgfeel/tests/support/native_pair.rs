@@ -4,9 +4,9 @@
 //! in its own network namespace. Kernel SNAT first assigns distinct public
 //! tuples, then both mappings expire and the peers roam to one shared address.
 //! Run `native_pair::kernel_pair_reference -- --ignored --exact` in the
-//! `forwarding` test with WGFEEL_PAIR_TEST_WG set to an absolute reviewed wg.
+//! `wgfeel` package's `gateway` test with WGFEEL_PAIR_TEST_WG set to an absolute reviewed wg.
 //! Requires the WireGuard, iptable_nat, xt_nat, xt_tcpudp and conntrack modules
-//! loaded, iproute2, iptables-legacy, util-linux and private user namespaces.
+//! loaded, iproute2, iptables-legacy, util-linux, bubblewrap and private user namespaces.
 use super::*;
 use std::{
     ffi::OsString,
@@ -106,6 +106,13 @@ fn ip(args: &[&str]) {
     command("/usr/bin/ip", args);
 }
 
+fn ip_in(namespace: &str, args: &[&str]) {
+    let net = format!("--net=/run/netns/{namespace}");
+    let mut scoped = vec![net.as_str(), "--", "/usr/bin/ip"];
+    scoped.extend_from_slice(args);
+    command("/usr/bin/nsenter", &scoped);
+}
+
 fn nat_mapping(host: u8, public_ip: &str, port: u16) {
     let inside_port = 41000 + u16::from(host);
     command(
@@ -134,14 +141,57 @@ fn nat_mapping(host: u8, public_ip: &str, port: u16) {
     );
 }
 
+fn assert_snat_used(expected: [&str; 2]) {
+    guard();
+    let output = Command::new("/usr/bin/iptables-legacy-save")
+        .args(["-c", "-t", "nat"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let rules = std::str::from_utf8(&output.stdout).unwrap();
+    for tuple in expected {
+        let selector = format!("--to-source {tuple}");
+        let rule = rules
+            .lines()
+            .find(|line| line.ends_with(&selector))
+            .expect("installed SNAT mapping");
+        let (packets, _) = rule.strip_prefix('[').unwrap().split_once(':').unwrap();
+        assert!(
+            packets.parse::<u64>().unwrap() > 0,
+            "no packets used {tuple}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires a reviewed wg binary and disposable user, mount and network namespaces"]
 fn kernel_pair_reference() {
-    let child = launch(
-        "/usr/bin/unshare",
-        ["--user", "--map-root-user", "--net", "--mount", "--"]
-            .map(Into::into)
+    // The control socket requires trusted ancestors all the way to /. A fresh
+    // root belongs to this user namespace even when the host root is unmapped.
+    let mut args: Vec<OsString> = "--unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid
+        --cap-add CAP_NET_ADMIN --cap-add CAP_NET_RAW --cap-add CAP_SYS_ADMIN
+        --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --symlink /run /var/run
+        --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64"
+        .split_ascii_whitespace()
+        .map(Into::into)
+        .collect();
+    for executable in [
+        std::env::current_exe().unwrap(),
+        env!("CARGO_BIN_EXE_wgfeel").into(),
+        std::env::var_os(WG)
+            .expect("set WGFEEL_PAIR_TEST_WG")
             .into(),
+    ] {
+        args.extend([
+            "--ro-bind".into(),
+            executable.clone().into(),
+            executable.into(),
+        ]);
+    }
+    args.push("--".into());
+    let child = launch(
+        "/usr/bin/bwrap",
+        args,
         "native_pair::kernel_entry_helper",
         "entry",
     );
@@ -164,11 +214,6 @@ fn kernel_pair_reference() {
 fn kernel_entry_helper() {
     assert_eq!(std::env::var(ROLE).as_deref(), Ok("entry"));
     guard();
-    command("/usr/bin/mount", &["--make-rprivate", "/"]);
-    command(
-        "/usr/bin/mount",
-        &["-t", "tmpfs", "-o", "mode=755", "tmpfs", "/run"],
-    );
     ip(&["link", "set", "lo", "up"]);
     // Refuse to auto-load modules into the host kernel.
     let modules = fs::read_to_string("/proc/modules").unwrap();
@@ -239,56 +284,54 @@ fn kernel_entry_helper() {
             ],
         );
         ip(&["link", "set", name, "netns", name]);
-        ip(&["-n", name, "link", "set", "lo", "up"]);
-        ip(&["-n", name, "link", "set", name, "mtu", "1280", "up"]);
-        ip(&[
-            "-n",
+        ip_in(name, &["link", "set", "lo", "up"]);
+        ip_in(name, &["link", "set", name, "mtu", "1280", "up"]);
+        ip_in(
             name,
-            "address",
-            "add",
-            &format!("10.91.0.{host}/32"),
-            "dev",
+            &["address", "add", &format!("10.91.0.{host}/32"), "dev", name],
+        );
+        ip_in(
             name,
-        ]);
-        ip(&[
-            "-n",
+            &[
+                "-6",
+                "address",
+                "add",
+                &format!("fd91::{host}/128"),
+                "dev",
+                name,
+                "nodad",
+            ],
+        );
+        ip_in(
             name,
-            "-6",
-            "address",
-            "add",
-            &format!("fd91::{host}/128"),
-            "dev",
+            &["route", "add", &format!("10.91.0.{dest}/32"), "dev", name],
+        );
+        ip_in(
             name,
-            "nodad",
-        ]);
-        ip(&[
-            "-n",
-            name,
-            "route",
-            "add",
-            &format!("10.91.0.{dest}/32"),
-            "dev",
-            name,
-        ]);
-        ip(&[
-            "-n",
-            name,
-            "-6",
-            "route",
-            "add",
-            &format!("fd91::{dest}/128"),
-            "dev",
-            name,
-        ]);
+            &[
+                "-6",
+                "route",
+                "add",
+                &format!("fd91::{dest}/128"),
+                "dev",
+                name,
+            ],
+        );
     }
-    let mut fixture = Fixture::configured(
-        Policy::new(vec![], both_directions("alpha"), vec![]),
-        &["alpha"],
-        None,
-        true,
-    );
-    let entry = UdpTransport::from_socket(UdpSocket::bind(("127.0.0.1", 51820)).unwrap()).unwrap();
-    let mut bridges = [(23, 1, 2, 40411, 40401), (24, 2, 1, 40412, 40402)].map(
+    let directory = populate(false, |net| {
+        if net.id() == &network("beta") {
+            net.with_device_pairs(vec![[
+                DeviceId::new("first").unwrap(),
+                DeviceId::new("second").unwrap(),
+            ]])
+            .unwrap()
+        } else {
+            net
+        }
+    });
+    let mut entry = Runtime::spawn(&directory.state(), "127.0.0.1:51820");
+    let address = entry.ready();
+    let mut bridges = [(25, 1, 2, 40411, 40401), (26, 2, 1, 40412, 40402)].map(
         |(key, host, dest, listen, native)| {
             let port = 41000 + u16::from(host);
             command(
@@ -300,8 +343,8 @@ fn kernel_entry_helper() {
             );
             ClientTransport::bind(ClientTransportConfig {
                 private_key: DevicePrivateKey::new(seed(key)).unwrap(),
-                entry_public_key: public(1),
-                entry: entry.local_addr().unwrap(),
+                entry_public_key: public(2),
+                entry: address,
                 local_transport: Ipv4Addr::new(10, 1, 0, host),
                 peer_transport: Ipv4Addr::new(10, 1, 0, dest),
                 listen: SocketAddr::from((Ipv4Addr::LOCALHOST, listen)),
@@ -322,24 +365,6 @@ fn kernel_entry_helper() {
             assert!(Instant::now() < deadline, "entry fixture timed out");
             for bridge in &mut bridges {
                 bridge.poll().unwrap();
-            }
-            entry.poll_local(&mut fixture.gateway).unwrap();
-            // The server learns the translated IP:port exclusively from its
-            // authenticated outer WireGuard sessions.
-            let paths = [0, 1].map(|i| {
-                let peer = &fixture.peers[i];
-                fixture.gateway.endpoint(&peer.context, &peer.id).unwrap()
-            });
-            for (marker, expected) in [
-                ("separate-nat", ["127.0.0.10:42001", "127.0.0.11:42002"]),
-                ("common-nat", ["127.0.0.12:43001", "127.0.0.12:43002"]),
-            ] {
-                let path = Path::new("/run").join(marker);
-                if !path.exists()
-                    && paths == expected.map(|s| Some(s.parse::<SocketAddr>().unwrap()))
-                {
-                    fs::write(path, []).unwrap();
-                }
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -363,7 +388,7 @@ fn kernel_entry_helper() {
     server
         .wait_for_stdout_line(b"pair-http-complete", DEADLINE)
         .unwrap();
-    assert!(Path::new("/run/separate-nat").exists());
+    assert_snat_used(["127.0.0.10:42001", "127.0.0.11:42002"]);
     // The first mappings expire while the devices are idle. The replacement
     // rules give both devices the same public address and independent ports.
     nat_mapping(1, "127.0.0.12", 43001);
@@ -384,9 +409,11 @@ fn kernel_entry_helper() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    assert!(Path::new("/run/common-nat").exists());
+    assert_snat_used(["127.0.0.12:43001", "127.0.0.12:43002"]);
     finished.store(true, Ordering::Relaxed);
     worker.join().unwrap();
+    entry.signal(Signal::TERM);
+    assert!(entry.finish().status.success());
     println!("kernel-pair-accepted");
 }
 

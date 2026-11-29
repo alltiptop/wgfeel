@@ -4,7 +4,6 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use wgfeel_core::{
@@ -26,28 +25,8 @@ const STAGES: [CommitStage; 5] = [
     CommitStage::AfterRename,
     CommitStage::AfterDirectorySync,
 ];
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wgfeel-management-store-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
-    }
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use wgfeel_test_support::TestDirectory;
+
 fn node(value: &str) -> NodeId {
     NodeId::new(value).unwrap()
 }
@@ -179,7 +158,7 @@ fn credential(changed: bool) -> AdminCredential {
 #[test]
 fn token_rotation_is_atomic_at_every_commit_boundary_and_never_persists_the_token() {
     for stage in STAGES {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = populated(&directory.state());
         let before = store.load().unwrap().unwrap();
         assert!(
@@ -301,7 +280,7 @@ fn spawn_fixture(path: &Path, mode: &str) -> ManagedChild {
 
 #[test]
 fn initialization_is_private_leaf_only_and_open_never_creates_a_directory() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let state = directory.state();
     assert!(matches!(
         ManagementStore::open(&state),
@@ -317,13 +296,13 @@ fn initialization_is_private_leaf_only_and_open_never_creates_a_directory() {
     assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     drop(store);
     assert!(ManagementStore::initialize(&state).is_ok());
-    assert!(ManagementStore::initialize(&directory.0.join("absent/leaf")).is_err());
-    assert!(!directory.0.join("absent").exists());
+    assert!(ManagementStore::initialize(&directory.path().join("absent/leaf")).is_err());
+    assert!(!directory.path().join("absent").exists());
 }
 
 #[test]
 fn complete_document_and_own_secrets_survive_a_fresh_process_without_public_leakage() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let store = populated(&directory.state());
     let loaded = store.load().unwrap().unwrap();
     assert_snapshot(&loaded, &old(), false);
@@ -380,7 +359,7 @@ fn complete_document_and_own_secrets_survive_a_fresh_process_without_public_leak
 
 #[test]
 fn optimistic_revision_and_authority_checks_precede_any_pending_file_change() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = ManagementStore::initialize(&directory.state()).unwrap();
     let pending = directory.state().join(".pending");
     private_write(&pending, b"safe unpublished sentinel");
@@ -490,7 +469,7 @@ fn optimistic_revision_and_authority_checks_precede_any_pending_file_change() {
 
 #[test]
 fn stale_editor_cannot_replace_a_new_revision_published_by_another_process() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let store = populated(&directory.state());
     let base = store
         .load()
@@ -524,7 +503,7 @@ fn stale_editor_cannot_replace_a_new_revision_published_by_another_process() {
 
 #[test]
 fn role_types_share_one_lifetime_lock_including_across_processes() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let store = populated(&directory.state());
     assert!(matches!(
         ManagementStore::open(&directory.state()),
@@ -581,7 +560,7 @@ fn gateway_key() -> NodeKeys {
 #[test]
 fn gateway_and_management_formats_cannot_be_loaded_or_overwritten_by_the_wrong_role() {
     for bound in [false, true] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut gateway = Store::initialize(&directory.state()).unwrap();
         let projection = gateway_projection();
         if bound {
@@ -631,7 +610,7 @@ fn gateway_and_management_formats_cannot_be_loaded_or_overwritten_by_the_wrong_r
             b"foreign pending must survive"
         );
     }
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     drop(populated(&directory.state()));
     let current = fs::read(directory.state().join("state.json")).unwrap();
     private_write(
@@ -669,7 +648,7 @@ fn gateway_and_management_formats_cannot_be_loaded_or_overwritten_by_the_wrong_r
 #[test]
 fn five_checkpoint_errors_preserve_whole_old_or_new_document_and_force_cas_reload() {
     for (index, stage) in STAGES.into_iter().enumerate() {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = populated(&directory.state());
         let mut visited = vec![];
         let result = store.commit_with_checkpoint(
@@ -711,7 +690,7 @@ fn five_checkpoint_errors_preserve_whole_old_or_new_document_and_force_cas_reloa
 #[test]
 fn crash_either_side_of_rename_recovers_complete_revision_and_lock() {
     for (mode, published) in [("before-rename", false), ("after-rename", true)] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         drop(populated(&directory.state()));
         let mut child = spawn_fixture(&directory.state(), mode);
         child
@@ -732,7 +711,7 @@ fn crash_either_side_of_rename_recovers_complete_revision_and_lock() {
 
 #[test]
 fn pending_is_never_authoritative_and_corruption_is_not_empty_state() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = ManagementStore::initialize(&directory.state()).unwrap();
     private_write(
         &directory.state().join(".pending"),
@@ -831,7 +810,7 @@ fn private_envelope_requires_exact_distinct_fields_and_valid_secret_arrays() {
     unknown["foreign_private_key"] = serde_json::json!("NEVER_ECHO_SECRET_INPUT");
     cases.push(unknown.to_string());
     for input in cases {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = ManagementStore::initialize(&directory.state()).unwrap();
         private_write(&directory.state().join("state.json"), input.as_bytes());
         private_write(
@@ -854,7 +833,7 @@ fn private_envelope_requires_exact_distinct_fields_and_valid_secret_arrays() {
             b"do not repair corrupt current"
         );
     }
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let store = ManagementStore::initialize(&directory.state()).unwrap();
     // A valid secret may contain zero bytes; only an entirely zero value is invalid.
     let mut sparse: serde_json::Value = serde_json::from_str(&valid).unwrap();
@@ -898,7 +877,7 @@ fn independent_malformed_wrong_version_and_invalid_ownership_documents_fail_clos
         .map(|document| envelope(&document, false).into_bytes())
         .chain([vec![0xff, 0xfe]])
     {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = ManagementStore::initialize(&directory.state()).unwrap();
         private_write(&directory.state().join("state.json"), &bytes);
         let error = store.load().unwrap_err();
@@ -917,7 +896,7 @@ fn independent_malformed_wrong_version_and_invalid_ownership_documents_fail_clos
 
 #[test]
 fn unsafe_directory_paths_and_permissions_are_rejected_without_repair() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let state = directory.state();
     drop(ManagementStore::initialize(&state).unwrap());
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
@@ -934,7 +913,7 @@ fn unsafe_directory_paths_and_permissions_are_rejected_without_repair() {
         0o755
     );
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    let link = directory.0.join("link");
+    let link = directory.path().join("link");
     symlink(&state, &link).unwrap();
     assert!(matches!(
         ManagementStore::open(&link),
@@ -974,13 +953,13 @@ fn unsafe_directory_paths_and_permissions_are_rejected_without_repair() {
 fn linked_or_special_current_and_pending_files_are_not_followed_unlinked_or_blocking() {
     for pending in [false, true] {
         for kind in ["symlink", "hardlink", "fifo", "directory"] {
-            let directory = Directory::new();
+            let directory = TestDirectory::create();
             if pending {
                 drop(populated(&directory.state()));
             } else {
                 drop(ManagementStore::initialize(&directory.state()).unwrap());
             }
-            let outside = directory.0.join("outside");
+            let outside = directory.path().join("outside");
             private_write(&outside, b"must remain untouched");
             let entry = directory
                 .state()

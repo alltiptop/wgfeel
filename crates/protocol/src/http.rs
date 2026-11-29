@@ -1,5 +1,7 @@
 //! Bounded HTTP/1.1 framing shared by local and encrypted API transports.
+mod connection;
 use crate::{MAX_REQUEST_BODY, Request, Response};
+pub use connection::Connection;
 
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_RESPONSE_BYTES: usize = wgfeel_core::MAX_MANAGEMENT_BYTES + MAX_HEADER_BYTES;

@@ -89,13 +89,13 @@ Inside a tenant network, wgfeel reserves UDP messages with both source and desti
 
 ## Verification
 
-The [process test](../crates/wgfeel/tests/support/device_pair.rs) runs production main, child entries, a relay and two bridges. It covers a first inner handshake after the entries and relay restart with main offline, HTTP, 1280-byte IP packets, rekey and applied revocation. The [kernel interoperability test](../crates/wireguard/tests/forwarding/native_pair.rs) uses two native Linux WireGuard interfaces in isolated namespaces, including a change from separate to shared SNAT addresses. The [Linux firewall test](../crates/wgfeel/tests/linux_peer_guard.rs) checks both IP families with the interface up, down and replaced. The kernel tests require explicitly selected host tools and disposable namespaces.
+The [process test](../crates/wgfeel/tests/support/device_pair.rs) runs production main, child entries, a relay and two bridges. It covers a first inner handshake after the entries and relay restart with main offline, HTTP, 1280-byte IP packets, rekey and applied revocation. The [kernel interoperability test](../crates/wgfeel/tests/support/native_pair.rs) uses two native Linux WireGuard interfaces in isolated namespaces, including a change from separate to shared SNAT addresses. The [Linux firewall test](../crates/wgfeel/tests/linux_peer_guard.rs) checks both IP families with the interface up, down and replaced. The kernel tests require explicitly selected host tools and disposable namespaces.
 
-The kernel tests passed with Linux `7.2.9-1-MANJARO` and wireguard-tools `1.0.20260223`. To repeat them on a host with the prerequisites listed in each test, set the paths below to the installed `wg` executable.
+To run the kernel tests on a host with the prerequisites listed in each test, set the paths below to the installed `wg` executable. The interoperability test also needs `bwrap` (bubblewrap) to give the entry's control socket a private, namespace-owned filesystem root.
 
 ```sh
 WGFEEL_PAIR_TEST_WG=/usr/bin/wg cargo test --offline --locked \
-  -p wgfeel-wireguard --test forwarding native_pair::kernel_pair_reference -- --ignored --exact
+  -p wgfeel --test gateway native_pair::kernel_pair_reference -- --ignored --exact
 WGFEEL_NATIVE_WG=/usr/bin/wg cargo test --offline --locked \
   -p wgfeel --test linux_peer_guard native_guard_blocks_default_route_fallback_and_remote_listen_port \
   -- --ignored --exact

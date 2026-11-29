@@ -1,6 +1,7 @@
 //! Shared bounded wire protocol; no authority, host sockets or persistent state.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use zeroize::{Zeroize, Zeroizing};
+pub mod device;
 pub mod enrollment;
 pub mod http;
 pub mod tcp;

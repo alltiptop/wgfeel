@@ -225,6 +225,66 @@ fn stop(child: ManagedChild) {
 }
 
 #[test]
+fn main_and_child_local_sockets_preserve_their_framing_policies() {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let fixture = Fixture::new();
+    fixture.initialize();
+    let main = fixture.start(1);
+    let (child, _) = fixture.start_child("child");
+    let mut stalled = vec![];
+    for (state, target, rejects_with_status) in [
+        (fixture.state(), "/api/v1/users", true),
+        (fixture.0.join("child"), "/internal/v1/join", false),
+    ] {
+        let connect = || {
+            let stream = UnixStream::connect(state.join("api.sock")).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            stream
+        };
+        let mut partial = connect();
+        partial.write_all(b"GET / HTTP/1.1\r\nHost: ").unwrap();
+        stalled.push(partial);
+
+        // The header fits the protocol limit and spans multiple socket reads.
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: local\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(5000)
+        );
+        assert_eq!(api::unix_bytes(&state, request.as_bytes()).status, 200);
+
+        let mut invalid = connect();
+        invalid.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut bytes = vec![];
+        invalid.read_to_end(&mut bytes).unwrap();
+        if rejects_with_status {
+            let error = wgfeel_protocol::http::decode_response(&bytes)
+                .unwrap()
+                .unwrap();
+            assert_eq!(error.status, 400);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&error.body).unwrap()["error"],
+                "invalid_http"
+            );
+        } else {
+            assert!(bytes.is_empty());
+        }
+    }
+    for mut partial in stalled {
+        assert_eq!(
+            partial.read(&mut [0]).unwrap(),
+            0,
+            "partial request must expire"
+        );
+    }
+    stop(child);
+    stop(main);
+}
+
+#[test]
 fn remote_commands_share_durable_authority_across_restart_and_require_bearer() {
     for traffic in ["relay", "off"] {
         let fixture = Fixture::new();

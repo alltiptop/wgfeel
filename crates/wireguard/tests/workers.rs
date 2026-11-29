@@ -3,14 +3,13 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     process::ExitCode,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gotatun::{
-    noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
+    noise::TunnResult,
     packet::Packet,
     x25519::{PublicKey, StaticSecret},
 };
@@ -82,64 +81,14 @@ fn server_address() -> SocketAddr {
     "198.51.100.1:51820".parse().unwrap()
 }
 
-struct Peer {
-    context: ContextId,
-    id: PeerId,
-    address: SocketAddr,
-    engine: Tunn,
-    limiter: Arc<RateLimiter>,
-}
+#[path = "support/peer.rs"]
+mod test_peer;
+use test_peer::TestPeer as Peer;
+
 impl Peer {
     fn new(context: ContextId, key: u8, server_key: u8) -> Self {
-        let private = StaticSecret::from(seed(key));
-        let limiter = Arc::new(RateLimiter::new(&PublicKey::from(&private), 100));
-        let id = peer_identity(&context);
-        Self {
-            context,
-            id,
-            address: SocketAddr::from((Ipv4Addr::new(198, 51, 100, key), 40000 + u16::from(key))),
-            engine: Tunn::new(
-                private,
-                PublicKey::from(public(server_key)),
-                None,
-                None,
-                IndexTable::from_os_rng(),
-                Arc::clone(&limiter),
-            ),
-            limiter,
-        }
-    }
-    fn initiate(&mut self) -> Vec<u8> {
-        self.engine
-            .format_handshake_initiation(false)
-            .unwrap()
-            .into_bytes()
-            .as_ref()
-            .to_vec()
-    }
-    fn receive(&mut self, server: SocketAddr, bytes: &[u8]) -> TunnResult {
-        self.limiter.try_reset_count();
-        let verified = self
-            .limiter
-            .verify_packet(server, Packet::copy_from(bytes))
-            .unwrap();
-        self.engine.handle_incoming_packet(verified)
-    }
-    fn encrypt(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.engine
-            .encapsulate_with_session(Packet::copy_from(bytes))
-            .unwrap()
-            .into_bytes()
-            .as_ref()
-            .to_vec()
-    }
-    fn assert_plaintext(&mut self, server: SocketAddr, bytes: &[u8], expected: &[u8]) {
-        let TunnResult::WriteToTunnel(packet) = self.receive(server, bytes) else {
-            panic!("worker output did not authenticate for expected peer");
-        };
-        assert!(packet.as_ref().len() >= expected.len());
-        assert!(packet.as_ref().len() - expected.len() <= 15);
-        assert_eq!(&packet.as_ref()[..expected.len()], expected);
+        let peer = peer_identity(&context);
+        Self::with_keys(context, peer, key, seed(key), public(server_key), None)
     }
 }
 
@@ -226,7 +175,7 @@ fn encrypted(event: DatagramEvent, peer: &Peer) -> Vec<u8> {
     };
     assert_eq!(destination, peer.address);
     assert_eq!(context, peer.context);
-    assert_eq!(actual.as_ref(), Some(&peer.id));
+    assert_eq!(actual.as_ref(), Some(&peer.peer));
     packet.as_bytes().to_vec()
 }
 fn establish(gateway: &mut WorkerGateway, peer: &mut Peer) {
@@ -248,7 +197,7 @@ fn establish(gateway: &mut WorkerGateway, peer: &mut Peer) {
             .is_none()
     );
     assert_eq!(
-        gateway.endpoint(&peer.context, &peer.id).unwrap(),
+        gateway.endpoint(&peer.context, &peer.peer).unwrap(),
         Some(peer.address)
     );
 }
@@ -264,10 +213,10 @@ fn exchange(gateway: &mut WorkerGateway, peer: &mut Peer, ipv6: bool) {
         panic!("expected authenticated inner packet");
     };
     assert_eq!(context, peer.context);
-    assert_eq!(actual, peer.id);
+    assert_eq!(actual, peer.peer);
     assert_eq!(received.as_bytes(), packet);
     let request = gateway
-        .send_datagram(&peer.context, &peer.id, &packet)
+        .send_datagram(&peer.context, &peer.peer, &packet)
         .unwrap();
     let wire = encrypted(completed(gateway, request).unwrap().unwrap(), peer);
     peer.assert_plaintext(server_address(), &wire, &packet);
@@ -381,10 +330,10 @@ fn gateway_initiation_busy_and_reset_preserve_other_context() {
     let mut beta = Peer::new(tenant("beta"), 12, 2);
     establish(&mut gateway, &mut beta);
     let first = gateway
-        .initiate_at(&alpha.context, &alpha.id, alpha.address)
+        .initiate_at(&alpha.context, &alpha.peer, alpha.address)
         .unwrap();
     assert!(matches!(
-        gateway.tick(&alpha.context, &alpha.id),
+        gateway.tick(&alpha.context, &alpha.peer),
         Err(WorkerError::Busy)
     ));
     let initiation = encrypted(completed(&mut gateway, first).unwrap().unwrap(), &alpha);
@@ -403,9 +352,9 @@ fn gateway_initiation_busy_and_reset_preserve_other_context() {
     );
     exchange(&mut gateway, &mut alpha, false);
     let old = alpha.encrypt(&plaintext(false));
-    let reset = gateway.reset(&alpha.context, &alpha.id).unwrap();
+    let reset = gateway.reset(&alpha.context, &alpha.peer).unwrap();
     assert!(completed(&mut gateway, reset).unwrap().is_none());
-    assert_eq!(gateway.endpoint(&alpha.context, &alpha.id).unwrap(), None);
+    assert_eq!(gateway.endpoint(&alpha.context, &alpha.peer).unwrap(), None);
     assert!(matches!(
         gateway.receive_datagram(alpha.address, &old),
         Err(WorkerError::WireGuard(WireGuardError::UnknownIndex))
@@ -430,10 +379,10 @@ fn service_peer_changes_preserve_sessions_and_never_reconfigure_tenants() {
     establish(&mut gateway, &mut manager);
     establish(&mut gateway, &mut user);
     let mut candidate = Peer::new(ContextId::Service, 5, 1);
-    candidate.id = PeerId::Node(NodeId::new("candidate").unwrap());
+    candidate.peer = PeerId::Node(NodeId::new("candidate").unwrap());
     candidate.address.set_port(45001);
-    let manager_id = manager.id.clone();
-    let candidate_id = candidate.id.clone();
+    let manager_id = manager.peer.clone();
+    let candidate_id = candidate.peer.clone();
     let manager_config = || PeerConfig {
         id: manager_id.clone(),
         public_key: DevicePublicKey::new(public(2)).unwrap(),
@@ -715,10 +664,10 @@ fn shared_udp_port_drives_all_worker_contexts_without_child_sockets() {
                 panic!("expected authenticated worker plaintext");
             };
             assert_eq!(context, peer.context);
-            assert_eq!(identity, peer.id);
+            assert_eq!(identity, peer.peer);
             assert_eq!(received.as_bytes(), packet);
             let request = gateway
-                .send_datagram(&peer.context, &peer.id, &packet)
+                .send_datagram(&peer.context, &peer.peer, &packet)
                 .unwrap();
             let wire = encrypted(completed(&mut gateway, request).unwrap().unwrap(), &peer);
             server.send_to(&wire, peer.address).unwrap();
@@ -1255,7 +1204,7 @@ fn parent_cookie_admission_is_single_and_retry_reaches_real_confined_worker() {
     assert_eq!(packet.as_bytes().len(), 64);
     assert_eq!(&packet.as_bytes()[..4], &[3, 0, 0, 0]);
     assert_eq!(gateway.workers(), before);
-    assert_eq!(gateway.endpoint(&peer.context, &peer.id).unwrap(), None);
+    assert_eq!(gateway.endpoint(&peer.context, &peer.peer).unwrap(), None);
     assert!(matches!(
         peer.receive(server_address(), packet.as_bytes()),
         TunnResult::Done
@@ -1292,7 +1241,7 @@ fn parent_cookie_admission_is_single_and_retry_reaches_real_confined_worker() {
     assert!(identity.is_none());
     assert_eq!(packet.as_bytes().len(), 64);
     assert_eq!(&packet.as_bytes()[..4], &[3, 0, 0, 0]);
-    assert_eq!(gateway.endpoint(&peer.context, &peer.id).unwrap(), None);
+    assert_eq!(gateway.endpoint(&peer.context, &peer.peer).unwrap(), None);
     let Submission::Queued(request) = gateway.receive_datagram(peer.address, &retry).unwrap()
     else {
         panic!("valid cookie retry must reach the configured worker");
@@ -1336,7 +1285,7 @@ fn roaming_requires_crypto_authentication_and_includes_malformed_ip_and_keepaliv
         WireGuardError::Protocol
     );
     assert_eq!(
-        gateway.endpoint(&peer.context, &peer.id).unwrap(),
+        gateway.endpoint(&peer.context, &peer.peer).unwrap(),
         Some(peer.address)
     );
     let DatagramEvent::Plaintext {
@@ -1348,10 +1297,10 @@ fn roaming_requires_crypto_authentication_and_includes_malformed_ip_and_keepaliv
         panic!("valid roaming packet must authenticate");
     };
     assert_eq!(context, peer.context);
-    assert_eq!(identity, peer.id);
+    assert_eq!(identity, peer.peer);
     assert_eq!(packet.as_bytes(), plaintext(false));
     assert_eq!(
-        gateway.endpoint(&peer.context, &peer.id).unwrap(),
+        gateway.endpoint(&peer.context, &peer.peer).unwrap(),
         Some(roaming)
     );
     let malformed_source = "198.51.100.78:40078".parse().unwrap();
@@ -1360,7 +1309,7 @@ fn roaming_requires_crypto_authentication_and_includes_malformed_ip_and_keepaliv
         WireGuardError::Protocol
     );
     assert_eq!(
-        gateway.endpoint(&peer.context, &peer.id).unwrap(),
+        gateway.endpoint(&peer.context, &peer.peer).unwrap(),
         Some(roaming)
     );
     let malformed = peer.encrypt(&[0x45; 19]);
@@ -1369,7 +1318,7 @@ fn roaming_requires_crypto_authentication_and_includes_malformed_ip_and_keepaliv
         WireGuardError::InvalidPacket
     );
     assert_eq!(
-        gateway.endpoint(&peer.context, &peer.id).unwrap(),
+        gateway.endpoint(&peer.context, &peer.peer).unwrap(),
         Some(malformed_source)
     );
     let keepalive_source = "198.51.100.79:40079".parse().unwrap();
@@ -1380,14 +1329,14 @@ fn roaming_requires_crypto_authentication_and_includes_malformed_ip_and_keepaliv
             .is_none()
     );
     assert_eq!(
-        gateway.endpoint(&peer.context, &peer.id).unwrap(),
+        gateway.endpoint(&peer.context, &peer.peer).unwrap(),
         Some(keepalive_source)
     );
     assert_eq!(gateway.workers()[0].state, WorkerState::Ready);
     peer.address = keepalive_source;
     let reply = plaintext(true);
     let request = gateway
-        .send_datagram(&peer.context, &peer.id, &reply)
+        .send_datagram(&peer.context, &peer.peer, &reply)
         .unwrap();
     let wire = encrypted(completed(&mut gateway, request).unwrap().unwrap(), &peer);
     peer.assert_plaintext(server_address(), &wire, &reply);

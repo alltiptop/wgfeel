@@ -1,36 +1,8 @@
 use super::*;
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{fs, sync::atomic::Ordering};
 use wgfeel_core::{Config, ManagementConfig, Policy};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wgfeel-management-durability-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
-    }
-
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use wgfeel_test_support::TestDirectory;
 
 fn document(generation: u64) -> ManagementDocument {
     ManagementDocument::new(
@@ -53,7 +25,7 @@ fn credential() -> AdminCredential {
     AdminCredential::new([19; 32]).unwrap()
 }
 
-fn populated(directory: &Directory) -> ManagementStore {
+fn populated(directory: &TestDirectory) -> ManagementStore {
     let mut store = ManagementStore::initialize(&directory.state()).unwrap();
     store
         .commit(&document(1), &key(), &credential(), None)
@@ -91,7 +63,7 @@ fn interrupt_publish(store: &mut ManagementStore, stage: CommitStage) {
 
 #[test]
 fn empty_and_successfully_published_stores_need_no_load_confirmation() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = ManagementStore::initialize(&directory.state()).unwrap();
     fail_confirmation(&store, true);
     assert!(store.load().unwrap().is_none());
@@ -106,7 +78,7 @@ fn empty_and_successfully_published_stores_need_no_load_confirmation() {
 
 #[test]
 fn opening_existing_authority_confirms_once_before_returning_it() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     drop(populated(&directory));
     for initialize in [false, true] {
         let store = if initialize {
@@ -126,7 +98,7 @@ fn opening_existing_authority_confirms_once_before_returning_it() {
 
 #[test]
 fn reopened_authority_stays_unavailable_until_confirmation_succeeds() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     drop(populated(&directory));
     let store = ManagementStore::open(&directory.state()).unwrap();
     fail_confirmation(&store, true);
@@ -145,7 +117,7 @@ fn reopened_authority_stays_unavailable_until_confirmation_succeeds() {
 #[test]
 fn uncertain_publication_is_confirmed_before_loading_its_generation() {
     for stage in [CommitStage::AfterRename, CommitStage::AfterDirectorySync] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = populated(&directory);
         interrupt_publish(&mut store, stage);
         assert_eq!(store.load().unwrap().unwrap().document(), &document(2));
@@ -158,7 +130,7 @@ fn uncertain_publication_is_confirmed_before_loading_its_generation() {
 
 #[test]
 fn uncertain_authority_cannot_be_loaded_or_replaced_until_confirmed() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = populated(&directory);
     interrupt_publish(&mut store, CommitStage::AfterRename);
     let visible = fs::read(directory.state().join("state.json")).unwrap();
@@ -201,7 +173,7 @@ fn uncertain_authority_cannot_be_loaded_or_replaced_until_confirmed() {
 
 #[test]
 fn failure_before_rename_keeps_the_previous_confirmation() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = populated(&directory);
     fail_confirmation(&store, true);
     assert!(matches!(
@@ -402,7 +374,7 @@ fn combined_pending_moves_reserve_the_real_destination_size_before_detaching() {
             .to_json(),
         Err(DomainError::LimitExceeded)
     ));
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = ManagementStore::initialize(&directory.state()).unwrap();
     store
         .commit_with_secrets(&active, &key(), &credential(), &secrets, None)

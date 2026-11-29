@@ -1606,6 +1606,7 @@ name = "wgfeel-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "ipnet",
  "schemars",
  "serde",
  "serde_json",
@@ -1718,6 +1719,7 @@ dependencies = [
  "aws-lc-rs",
  "gotatun",
  "rustix",
+ "smoltcp",
  "wgfeel-core",
  "wgfeel-sandbox",
  "wgfeel-test-support",

@@ -35,6 +35,9 @@ impl Drop for ClearPlaintext<'_> {
 }
 
 #[cfg(test)]
+mod projection_tests;
+
+#[cfg(test)]
 #[path = "gateway_tests.rs"]
 mod tests;
 
@@ -67,10 +70,6 @@ pub struct Gateway {
     // None marks a failed invariant. All engines and routing state are then
     // dropped; callers must reconstruct the gateway from trusted configuration.
     router: Option<Router>,
-    pub(crate) projection: Option<GatewayProjection>,
-    pub(crate) broadcast_jobs: std::collections::VecDeque<crate::forwarding::LocalBroadcast>,
-    pub(crate) broadcast_first: bool,
-    pub(crate) broadcast_limits: crate::broadcast::Limits,
     plaintext_pool: PacketBufPool<{ crate::MAX_PLAINTEXT_SIZE }>,
 }
 impl fmt::Debug for Gateway {
@@ -81,33 +80,6 @@ impl fmt::Debug for Gateway {
     }
 }
 impl Gateway {
-    /// Build local crypto contexts from a recipient-bound public projection.
-    /// The caller must authenticate Management delivery before invoking this
-    /// constructor. Raw plaintext events still require forwarding authorization.
-    pub fn from_local_projection<'a>(
-        projection: &GatewayProjection,
-        expected_management: &NodeId,
-        local_node_id: &NodeId,
-        node_key: &NodeKeys,
-        tenants: impl IntoIterator<Item = (&'a NetworkId, &'a TenantPrivateKey)>,
-        limits: Limits,
-    ) -> Result<Self, WireGuardError> {
-        let contexts = local_contexts(
-            projection,
-            expected_management,
-            local_node_id,
-            node_key,
-            tenants,
-        )?;
-        let mut gateway = Self::new(contexts, limits)?;
-        gateway.projection = Some(projection.clone());
-        Ok(gateway)
-    }
-
-    pub fn projection(&self) -> Option<&GatewayProjection> {
-        self.projection.as_ref()
-    }
-
     pub fn receive_datagram(
         &mut self,
         source: SocketAddr,
@@ -244,10 +216,6 @@ impl Gateway {
             contexts,
             indices,
             router: Some(Router::new(routes)?),
-            projection: None,
-            broadcast_jobs: Default::default(),
-            broadcast_first: false,
-            broadcast_limits: Default::default(),
             plaintext_pool: PacketBufPool::new(1),
         })
     }
@@ -261,10 +229,8 @@ impl Gateway {
 
     /// Replace peers of a standalone service endpoint, preserving sessions for
     /// unchanged identities. Only a trusted coordinator may change this list.
-    /// Tenant workers and projection-backed gateways cannot use this operation.
     pub fn set_service_peers(&mut self, configs: Vec<PeerConfig>) -> Result<(), WireGuardError> {
         if self.router.is_none()
-            || self.projection.is_some()
             || self.contexts.len() != 1
             || self.contexts[0].id != ContextId::Service
             || configs.len() > MAX_SERVICE_PEERS
@@ -671,7 +637,6 @@ impl Gateway {
         // bad datagram. Drop all leases, keys and sessions before accepting any
         // further work; reconstructing from trusted config is required.
         self.router = None;
-        self.broadcast_jobs.clear();
         self.contexts.clear();
     }
 }
