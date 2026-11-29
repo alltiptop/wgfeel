@@ -164,7 +164,6 @@ fn dynamic_ids_are_read_only_and_display_only_public_names() {
                     status: 200,
                     generation: Some(7),
                     body: body.as_bytes().to_vec(),
-                    is_config: false,
                 }))
                 .unwrap();
         });

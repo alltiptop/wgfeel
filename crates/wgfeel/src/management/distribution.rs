@@ -25,7 +25,8 @@ struct ResultMessage {
     id: NodeId,
     key: DevicePublicKey,
     generation: u64,
-    applied: bool,
+    // None means no valid acknowledgement. Older nodes omit the pair capability.
+    device_pairs: Option<bool>,
 }
 struct Worker {
     sender: SyncSender<Job>,
@@ -61,24 +62,24 @@ impl Distributor {
                             wgfeel_protocol::Response,
                             &'static str,
                         >| {
-                            response.is_ok_and(|response| {
-                                response.status == 200
-                                    && response.generation == Some(job.generation)
-                                    && serde_json::from_slice::<serde_json::Value>(&response.body)
-                                        .is_ok_and(|body| {
-                                            body["applied"] == true
-                                                && body["generation"] == job.generation
-                                                && body["recipient"]
-                                                    == job.node.recipient().as_str()
-                                        })
-                            })
+                            let response = response.ok()?;
+                            if response.status != 200 || response.generation != Some(job.generation)
+                            {
+                                return None;
+                            }
+                            let body =
+                                serde_json::from_slice::<serde_json::Value>(&response.body).ok()?;
+                            (body["applied"] == true
+                                && body["generation"] == job.generation
+                                && body["recipient"] == job.node.recipient().as_str())
+                            .then(|| body["device_pairs"] == true)
                         };
-                        let applied = if let Some(mut tunnel) = job.withdrawal.take() {
-                            job.node.endpoints().iter().any(|endpoint| {
+                        let device_pairs = if let Some(mut tunnel) = job.withdrawal.take() {
+                            job.node.endpoints().iter().find_map(|endpoint| {
                                 if current.load(Ordering::Relaxed) != job.generation
                                     || tunnel.reset().is_err()
                                 {
-                                    return false;
+                                    return None;
                                 }
                                 accepted(remote::exchange_on(
                                     &mut tunnel,
@@ -102,7 +103,7 @@ impl Distributor {
                                 id: job.node.recipient().clone(),
                                 key: job.node.service_public_key().clone(),
                                 generation: job.generation,
-                                applied,
+                                device_pairs,
                             })
                             .is_err()
                         {
@@ -161,10 +162,16 @@ impl Distributor {
             {
                 worker.busy = None;
             }
-            let confirmed = result.applied
-                && service
-                    .acknowledge(result.id.clone(), &result.key, result.generation)
-                    .is_ok();
+            let confirmed = result.device_pairs.is_some_and(|capable| {
+                service
+                    .acknowledge_capabilities(
+                        result.id.clone(),
+                        &result.key,
+                        result.generation,
+                        capable,
+                    )
+                    .is_ok()
+            });
             let delay = if result.generation != self.generation {
                 0
             } else if confirmed {

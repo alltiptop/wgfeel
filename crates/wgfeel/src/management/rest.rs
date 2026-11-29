@@ -135,7 +135,6 @@ pub(super) fn settings_response(settings: Option<&RestApi>) -> Response {
     Response {
         status: 200,
         generation: None,
-        is_config: false,
         body: serde_json::json!({"listen":settings.map(RestApi::listen)})
             .to_string()
             .into_bytes(),

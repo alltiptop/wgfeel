@@ -122,22 +122,16 @@ node only confirms registration, not that it has applied the latest revision.
 
 ## Connect devices
 
-Install a standard WireGuard client on each device. On `main`, as root:
+Create the user on main, then register a device using the public key supplied by its owner.
 
 ```sh
 wgfeel user add Alice
+wgfeel device add
 ```
 
-1. Name the first device `Phone` when prompted. `user add` then opens Alice's
-   menu (`1. add device`, `2. remove user`, `3. suspend user`, `4. show devices`, `5. egresses`).
-2. Select `4` (`show devices`), then `1` (`Phone`) to display its WireGuard
-   configuration. Import it privately into the phone's WireGuard client.
-3. Add a second device named `Laptop`—either by choosing `1` (`add device`) in
-   Alice's menu or by exiting and running `wgfeel device add`. Import its
-   separate configuration into the laptop's client and activate both tunnels.
+Select Alice, enter a device name (Enter accepts the suggested `deviceN`), and paste its WireGuard public key. The device receives an ID and tunnel addresses. Give its owner the exported public profile parameters. [Client setup](DEVICE_PAIRS.md#register-the-device)
 
-Never reuse one device's configuration on another device. Use
-`wgfeel device show` at any time to reopen a device's details and configuration.
+To enroll through a panel, run `wgfeel device add --get-token` and select Alice. The panel backend sends its admin bearer together with the one-time device token in a POST request. [Enrollment API](REST_API.md#device-enrollment-for-a-panel-or-external-service)
 
 ### Route a user through an external WireGuard provider
 
@@ -166,13 +160,14 @@ wgfeel user egress list USER_ID
 For an internet exit, use `--internet`. This grants the default route only
 in IP families supported by both the profile addresses and provider
 `AllowedIPs`. Add `--dns-default` to select the provider's eligible resolvers,
-or use `--dns-zones corp.example,lab.example` for split DNS. Re-export and
-re-import the affected device profiles after changing routes or DNS.
+or use `--dns-zones corp.example,lab.example` for split DNS. After changing routes or DNS, export fresh public parameters, rebuild the
+profile on each affected device and apply it.
 
-### Export format and endpoints
+### Native profile format and endpoints
 
-`main` generates keys, IPv4/IPv6 addresses and hostnames automatically, and
-assigns each device a home `entry` node.
+The device generates its key. Main assigns the tunnel addresses, hostname and
+home `entry` node. The local profile builder combines these parameters with
+the device key.
 
 - Each `entry` node serving the user appears as a `[Peer]` section labelled
   with `# Node:`.
@@ -183,7 +178,7 @@ assigns each device a home `entry` node.
 
 ### Test connectivity and split DNS
 
-From each exported configuration, note the device's `Address` and its
+In each native profile, note the device's `Address` and its
 `# available at <name>.feel.internal` hostname.
 
 1. Ping the other device's IPv4 and IPv6 addresses (allow ICMP or your test

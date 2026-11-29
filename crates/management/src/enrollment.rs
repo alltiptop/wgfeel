@@ -76,7 +76,7 @@ impl Invitations {
                 .map_err(|_| EnrollmentError::Unavailable)?,
         )
         .map_err(|_| EnrollmentError::Unavailable)?;
-        if public == management_public_key {
+        if public.x25519_coordinate() == management_public_key.x25519_coordinate() {
             return Err(EnrollmentError::Unavailable);
         }
         let expires_at = unix_seconds
@@ -145,8 +145,9 @@ impl Invitations {
         now: Instant,
     ) -> Result<&mut Entry, EnrollmentError> {
         let entry = self.entry(id, authenticated_key, now)?;
-        if claim.public_keys().contains(&&entry.temporary_public_key)
-            || claim.public_keys().contains(&&entry.management_public_key)
+        let permanent = claim.public_keys().map(DevicePublicKey::x25519_coordinate);
+        if permanent.contains(&entry.temporary_public_key.x25519_coordinate())
+            || permanent.contains(&entry.management_public_key.x25519_coordinate())
         {
             return Err(EnrollmentError::InvalidIdentity);
         }

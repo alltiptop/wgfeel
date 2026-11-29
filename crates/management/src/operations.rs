@@ -1,4 +1,7 @@
-use super::{ApiError, ManagementService, generated_id, models::*, provision, storage_error};
+use super::{
+    ApiError, ManagementService, generated_id, models::*, openapi::CredentialPayload, provision,
+    storage_error,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use wgfeel_core::*;
 use wgfeel_store::{ManagementSecrets, StoredManagement};
@@ -17,12 +20,12 @@ impl<'a> Context<'a> {
             users: document
                 .clients()
                 .iter()
-                .map(|user| user_view(document, user))
+                .map(|user| user_view(self.state, user))
                 .collect::<Result<_, _>>()?,
         })
     }
     pub fn get_user(&self, user: &str) -> Result<User<'a>, ApiError> {
-        user_view(self.state.document(), self.user(user)?)
+        user_view(self.state, self.user(user)?)
     }
     pub(super) fn user(&self, id: &str) -> Result<&'a Client, ApiError> {
         self.state
@@ -93,11 +96,17 @@ impl<'a> Context<'a> {
             .iter()
             .chain(self.state.retired_gateways())
             .map(|node| {
-                let acknowledged = self.service.delivered.get(node.recipient()).copied();
+                let ack = self
+                    .service
+                    .delivered
+                    .get(node.recipient())
+                    .filter(|a| &a.key == node.service_public_key());
+                let acknowledged = ack.and_then(|a| a.revision);
                 GatewayDelivery {
                     id: node.recipient(),
                     desired: self.revision,
                     acknowledged,
+                    device_pairs_supported: ack.map(|a| a.device_pairs),
                     status: if node.endpoint().is_none() {
                         DeliveryStatus::Unconfigured
                     } else if acknowledged == Some(self.revision) {
@@ -117,10 +126,12 @@ impl<'a> Context<'a> {
     pub fn issue_invitation(
         &mut self,
         input: InvitationOptions,
-    ) -> Result<IssuedInvitation, ApiError> {
-        self.service.issue_invitation(self.state, input)
+    ) -> Result<CredentialPayload<IssuedInvitation>, ApiError> {
+        self.service
+            .issue_invitation(self.state, input)
+            .map(CredentialPayload)
     }
-    pub fn rotate_token(&mut self) -> Result<RotatedToken, ApiError> {
+    pub fn rotate_token(&mut self) -> Result<CredentialPayload<RotatedToken>, ApiError> {
         let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
         aws_lc_rs::rand::fill(bytes.as_mut_slice())
             .map_err(|_| ApiError(503, "randomness_unavailable"))?;
@@ -131,7 +142,7 @@ impl<'a> Context<'a> {
             .store
             .rotate_admin_credential(&credential)
             .map_err(storage_error)?;
-        Ok(RotatedToken { token })
+        Ok(CredentialPayload(RotatedToken { token }))
     }
     pub fn create_user(&mut self, input: AddUser) -> Result<ChangeReceipt, ApiError> {
         self.change(|_, _| {
@@ -171,6 +182,99 @@ impl<'a> Context<'a> {
             broadcast: user_network(&next, client)?.broadcast(),
         })
     }
+    pub fn list_device_pairs(&self, user: &str) -> Result<DevicePairs<'a>, ApiError> {
+        let network = user_network(self.state.document(), self.user(user)?)?;
+        Ok(DevicePairs {
+            pairs: network.device_pairs(),
+        })
+    }
+
+    pub fn enable_device_pair(
+        &mut self,
+        user: &str,
+        first: &str,
+        second: &str,
+        _: EmptyObject,
+    ) -> Result<ChangeReceipt, ApiError> {
+        self.set_device_pair(user, first, second, true)
+    }
+
+    pub fn remove_device_pair(
+        &mut self,
+        user: &str,
+        first: &str,
+        second: &str,
+    ) -> Result<ChangeReceipt, ApiError> {
+        self.set_device_pair(user, first, second, false)
+    }
+
+    fn set_device_pair(
+        &mut self,
+        user: &str,
+        first: &str,
+        second: &str,
+        enabled: bool,
+    ) -> Result<ChangeReceipt, ApiError> {
+        let client = self.user(user)?;
+        let network = user_network(self.state.document(), client)?;
+        let mut pair = [DeviceId::new(first)?, DeviceId::new(second)?];
+        pair.sort();
+        if enabled {
+            for id in &pair {
+                if !client.devices().iter().any(|d| d.id() == id) {
+                    return Err(ApiError(404, "not_found"));
+                }
+                let registration = network
+                    .devices()
+                    .iter()
+                    .find(|d| d.id() == id)
+                    .ok_or(ApiError(409, "device_unassigned"))?;
+                if provision::server_key_reserved(self.state, registration.public_key())? {
+                    return Err(ApiError(409, "device_pair_requires_external_key"));
+                }
+            }
+            // A projection carries pair policy to every traffic participant in
+            // this network. Establish support before sending its first revision.
+            if network.device_pairs().binary_search(&pair).is_err()
+                && !self.network_supports_pairs(network.id())
+            {
+                return Err(ApiError(409, "device_pair_capability_pending"));
+            }
+        }
+        let [first, second] = pair;
+        self.change(|_, _| {
+            Ok((
+                ManagementChange::SetDevicePair {
+                    client: client.id().clone(),
+                    first,
+                    second,
+                    enabled,
+                },
+                user.to_owned(),
+            ))
+        })
+    }
+    fn network_supports_pairs(&self, network: &NetworkId) -> bool {
+        self.state
+            .document()
+            .routing()
+            .assignments()
+            .iter()
+            .filter(|node| {
+                node.traffic().carries_user_traffic() && node.networks().contains(network)
+            })
+            .all(|node| {
+                self.service
+                    .delivered
+                    .get(node.recipient())
+                    .is_some_and(|ack| {
+                        ack.device_pairs
+                            && ack.revision == Some(self.revision)
+                            && &ack.key == node.service_public_key()
+                    })
+            })
+    }
+
     pub fn get_device_broadcast(
         &self,
         user: &str,
@@ -207,17 +311,33 @@ impl<'a> Context<'a> {
             .ok_or(ApiError(409, "device_unassigned"))
     }
     pub fn delete_user(&mut self, user: &str) -> Result<ChangeReceipt, ApiError> {
-        self.change(|_, _| {
+        let receipt = self.change(|_, _| {
             Ok((
                 ManagementChange::RemoveClient {
                     client: ClientId::new(user)?,
                 },
                 user.into(),
             ))
-        })
+        });
+        self.retire_device_invitations(user, receipt)
     }
     pub fn suspend_user(&mut self, user: &str, _: EmptyObject) -> Result<ChangeReceipt, ApiError> {
-        self.set_suspended(user, true)
+        let receipt = self.set_suspended(user, true);
+        self.retire_device_invitations(user, receipt)
+    }
+    fn retire_device_invitations(
+        &mut self,
+        user: &str,
+        receipt: Result<ChangeReceipt, ApiError>,
+    ) -> Result<ChangeReceipt, ApiError> {
+        // A failed directory sync can still publish a suspension or deletion.
+        if matches!(
+            receipt,
+            Ok(_) | Err(ApiError(503, "commit_uncertain_reload_required"))
+        ) {
+            self.service.device_invitations.revoke_user(user);
+        }
+        receipt
     }
     pub fn resume_user(&mut self, user: &str, _: EmptyObject) -> Result<ChangeReceipt, ApiError> {
         self.set_suspended(user, false)
@@ -238,7 +358,8 @@ impl<'a> Context<'a> {
         user: &str,
         input: AddDevice,
     ) -> Result<ChangeReceipt, ApiError> {
-        self.change(|doc, secrets| provision::device(doc, secrets, user, input))
+        let state = self.state;
+        self.change(|_, _| provision::device(state, user, input))
     }
     pub fn delete_device(&mut self, user: &str, device: &str) -> Result<ChangeReceipt, ApiError> {
         self.change(|_, _| {
@@ -252,7 +373,8 @@ impl<'a> Context<'a> {
         })
     }
     pub fn create_gateway(&mut self, input: AddGateway) -> Result<ChangeReceipt, ApiError> {
-        self.change(|doc, _| add_gateway(doc, input))
+        let state = self.state;
+        self.change(|_, _| add_gateway(state, input))
     }
     pub fn delete_gateway(&mut self, gateway: &str) -> Result<ChangeReceipt, ApiError> {
         self.change(|_, _| {
@@ -318,7 +440,7 @@ impl<'a> Context<'a> {
     }
 }
 
-fn user_network<'a>(
+pub(super) fn user_network<'a>(
     document: &'a ManagementDocument,
     client: &Client,
 ) -> Result<&'a Network, ApiError> {
@@ -350,10 +472,8 @@ fn device_views<'a>(client: &'a Client, network: &'a Network) -> Vec<DeviceView<
         .map(|d| device_view(d, network))
         .collect()
 }
-fn user_view<'a>(
-    document: &'a ManagementDocument,
-    client: &'a Client,
-) -> Result<User<'a>, ApiError> {
+fn user_view<'a>(state: &'a StoredManagement, client: &'a Client) -> Result<User<'a>, ApiError> {
+    let document = state.document();
     let network = user_network(document, client)?;
     Ok(User {
         id: client.id(),
@@ -397,20 +517,23 @@ fn gateway_view<'a>(
     }
 }
 
-pub(super) fn public_key(value: &str) -> Result<DevicePublicKey, ApiError> {
-    let bytes = super::decode_key(value).map_err(|_| ApiError(422, "invalid_public_key"))?;
-    DevicePublicKey::new(*bytes).map_err(Into::into)
+pub(super) fn gateway_public_key(bytes: [u8; 32]) -> Result<DevicePublicKey, DomainError> {
+    if !canonical_public_key(&bytes) {
+        return Err(DomainError::InvalidKey);
+    }
+    super::registration_public_key(bytes)
 }
 
 fn add_gateway(
-    document: &ManagementDocument,
+    state: &StoredManagement,
     mut value: AddGateway,
 ) -> Result<(ManagementChange, String), ApiError> {
     if !value.users.is_empty() && !value.networks.is_empty() {
         return Err(ApiError(422, "conflicting_scope"));
     }
     let user_network = |id: &str| -> Result<NetworkId, ApiError> {
-        document
+        state
+            .document()
             .clients()
             .iter()
             .find(|client| client.id().as_str() == id)
@@ -424,6 +547,14 @@ fn add_gateway(
         value.endpoint.is_some() && value.networks.is_empty() && value.tenants.is_empty(),
     );
     let id = generated_id(value.id)?;
+    let public_key = |value: &str| -> Result<DevicePublicKey, ApiError> {
+        let bytes = super::decode_key(value).map_err(|_| ApiError(422, "invalid_public_key"))?;
+        let key = gateway_public_key(*bytes).map_err(|_| ApiError(422, "invalid_public_key"))?;
+        if state.was_server_device_key(&key) {
+            return Err(ApiError(422, "invalid_public_key"));
+        }
+        Ok(key)
+    };
     let tenants = value
         .tenants
         .into_iter()

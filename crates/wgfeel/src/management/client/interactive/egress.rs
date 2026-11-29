@@ -10,7 +10,7 @@ use profile_input::Source;
 use zeroize::Zeroizing;
 
 const ROOT: &str = "/api/v1/egresses";
-const REEXPORT: &str = "Re-export and re-import the affected device profiles.";
+const REBUILD: &str = "Export fresh public parameters, then rebuild and re-import the profile on each affected device.";
 const NEED_TERMINAL: &str = "this operation requires an interactive terminal";
 const SNAPSHOT_CHANGED: &str =
     "Management revision changed during selection; run the command again";
@@ -366,7 +366,7 @@ impl Ui<'_> {
         )?;
         self.public_output(&result, "Egress added")?;
         if policy.is_some() {
-            writeln!(self.out, "{REEXPORT}").map_err(|_| IO_ERROR)?
+            writeln!(self.out, "{REBUILD}").map_err(|_| IO_ERROR)?
         }
         Ok(())
     }
@@ -401,7 +401,7 @@ impl Ui<'_> {
         self.public_output(&r, "Egress replaced")?;
         writeln!(
             self.out,
-            "If the provider DNS changed, re-export and re-import the affected device profiles."
+            "If the provider DNS changed, export fresh public parameters, then rebuild and re-import the profile on each affected device."
         )
         .map_err(|_| IO_ERROR)
     }
@@ -624,7 +624,7 @@ impl Ui<'_> {
             }
         }
         result?;
-        writeln!(self.out, "Assignment saved. {REEXPORT}").map_err(|_| IO_ERROR)
+        writeln!(self.out, "Assignment saved. {REBUILD}").map_err(|_| IO_ERROR)
     }
     fn remove_grant(
         &mut self,
@@ -665,7 +665,7 @@ impl Ui<'_> {
                 Some(rev),
                 b"",
             )?;
-            writeln!(self.out, "Assignment removed. {REEXPORT}").map_err(|_| IO_ERROR)?;
+            writeln!(self.out, "Assignment removed. {REBUILD}").map_err(|_| IO_ERROR)?;
         }
         Ok(())
     }

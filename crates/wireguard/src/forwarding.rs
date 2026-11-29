@@ -62,6 +62,9 @@ impl Gateway {
                         == Some(&wgfeel_core::INTERNAL_BROADCAST_IPV4.octets())
                     && packet.as_bytes()[0] >> 4 == 4
                 {
+                    if crate::client_transport::is_pair_transport(packet.as_bytes()) {
+                        return Err(ForwardError::Denied);
+                    }
                     if self.broadcast_jobs.len() >= crate::broadcast::MAX_JOBS
                         || self
                             .broadcast_jobs
@@ -232,6 +235,12 @@ pub(crate) fn authorize_routed(
             RouteError::UnknownDestination => ForwardError::UnknownDestination,
             RouteError::AmbiguousDestination => ForwardError::AmbiguousDestination,
         })?;
+    if crate::client_transport::is_pair_transport(packet.as_bytes())
+        && (!crate::client_transport::valid_pair_transport(packet.as_bytes())
+            || !projection.config().pair_permitted(&source, &destination))
+    {
+        return Err(ForwardError::Denied);
+    }
     if !projection
         .assignment()
         .tenants()
@@ -308,6 +317,9 @@ pub(crate) fn authorize_dns(
     };
     if !wgfeel_core::is_dns_address(service) {
         return Ok(false);
+    }
+    if crate::client_transport::is_pair_transport(bytes) {
+        return Err(ForwardError::Denied);
     }
     let (ContextId::Tenant(network), PeerId::Device(id)) = (context, peer) else {
         return Err(ForwardError::Denied);

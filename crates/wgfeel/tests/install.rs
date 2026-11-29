@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     ffi::OsString,
     fs,
@@ -594,7 +595,7 @@ fn separately_installed_node_joins_and_receives_updates_over_ipv4_and_ipv6() {
             &state,
             "POST",
             &format!("/api/v1/users/{}/devices", user["id"].as_str().unwrap()),
-            serde_json::json!({"name":"Alice phone"}),
+            serde_json::json!({"name":"Alice phone", "public_key":STANDARD.encode(wgfeel_test_support::fixture_public(&[54;32]).as_bytes())}),
         );
         let generation = device["generation"].as_u64().unwrap();
         wait_applied(generation);

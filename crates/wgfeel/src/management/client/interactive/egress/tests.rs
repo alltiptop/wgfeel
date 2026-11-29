@@ -17,7 +17,6 @@ fn response(value: Value, revision: u64) -> Response {
     Response {
         status: 200,
         generation: Some(revision),
-        is_config: false,
         body: serde_json::to_vec(&value).unwrap(),
     }
 }
@@ -77,7 +76,7 @@ fn stdin_import_is_atomic_and_uses_only_supported_default_routes() {
             ("POST".into(), ROOT.into(), Some(7))
         ]
     );
-    assert!(out.contains(REEXPORT));
+    assert!(out.contains(REBUILD));
     assert!(
         !out.contains("PrivateKey")
             && !out.contains(&STANDARD.encode([41; 32]))
@@ -138,7 +137,7 @@ fn placement_conflict_reports_partial_success_without_rollback_or_retry() {
         [None, None, Some(4), Some(5)]
     );
     assert!(out.contains("Egress attached to edge. User assignment was not saved."));
-    assert!(!out.contains(REEXPORT));
+    assert!(!out.contains(REBUILD));
 }
 #[test]
 fn prompt_cancellation_distinguishes_eof_from_enter_and_skips_users_when_unplaced() {

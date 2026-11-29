@@ -1539,6 +1539,20 @@ impl LocalGateway {
         let ContextId::Tenant(network) = &context else {
             return None;
         };
+        let pair = crate::client_transport::is_pair_transport(packet.as_bytes());
+        if pair
+            && (wgfeel_core::is_internal_broadcast_ipv4(dst)
+                || expected
+                    .as_ref()
+                    .is_some_and(|label| !matches!(label, MeshTraffic::Pair(_)))
+                || matches!(peer, PeerId::Gateway(_)) && expected.is_none())
+        {
+            return Some(dropped(
+                context,
+                Some(peer),
+                LocalError::Forward(ForwardError::Denied),
+            ));
+        }
         if wgfeel_core::is_internal_broadcast_ipv4(dst) {
             let (source, home) = match (&peer, &expected) {
                 (PeerId::Device(id), None) => (
@@ -1614,6 +1628,13 @@ impl LocalGateway {
             (PeerId::Device(id), None) => {
                 let endpoint = Endpoint::new(network.clone(), id.clone());
                 let classification = self.projection.classify_destination(&endpoint, dst);
+                if pair && !matches!(classification, Destination::Device(_)) {
+                    return Some(dropped(
+                        context,
+                        Some(peer),
+                        LocalError::Forward(ForwardError::Denied),
+                    ));
+                }
                 if matches!(
                     classification,
                     Destination::Drop | Destination::Broadcast | Destination::InternalDns
@@ -1697,10 +1718,14 @@ impl LocalGateway {
                     ));
                 }
             };
-        if expected
-            .as_ref()
-            .is_some_and(|expected| expected != &MeshTraffic::Device(traffic.clone()))
-        {
+        let target_device = traffic.destination.device().clone();
+        let target_network = traffic.destination.network().clone();
+        let label = if pair {
+            MeshTraffic::Pair(traffic)
+        } else {
+            MeshTraffic::Device(traffic)
+        };
+        if expected.as_ref().is_some_and(|expected| expected != &label) {
             return Some(dropped(
                 origin.context,
                 Some(origin.peer),
@@ -1709,17 +1734,11 @@ impl LocalGateway {
         }
         let target = match home {
             Some(home) if &home != self.projection.recipient() => PeerId::Gateway(home),
-            _ => PeerId::Device(traffic.destination.device().clone()),
+            _ => PeerId::Device(target_device),
         };
-        let context = ContextId::Tenant(traffic.destination.network().clone());
+        let context = ContextId::Tenant(target_network);
         let remote = matches!(target, PeerId::Gateway(_));
-        self.encrypt(
-            origin,
-            context,
-            target,
-            packet,
-            remote.then_some(MeshTraffic::Device(traffic)),
-        )
+        self.encrypt(origin, context, target, packet, remote.then_some(label))
     }
 
     pub fn lease_active(&self, lease: &WorkerLease) -> bool {
@@ -1755,6 +1774,9 @@ impl LocalGateway {
                 remote,
                 packet,
             } => {
+                if crate::client_transport::is_pair_transport(packet.as_bytes()) {
+                    return None;
+                }
                 let device = self.projection.device(&binding.device)?;
                 if device.gateway() != Some(&binding.home)
                     || !device.addresses().contains(&binding.inside)

@@ -23,8 +23,10 @@ Security-sensitive changes must preserve these properties:
     TLS reverse proxy for remote HTTP access.
 - **Hashed bearer tokens**: `main` generates 32 random bytes for each
   administrator bearer token on initialization and rotation, storing only an
-  HMAC-SHA256 verifier with a random salt in its private state. Every
-  authenticated request is verified against the current snapshot.
+  HMAC-SHA256 verifier with a random salt in its private state. Administrative
+  bearer authentication uses the current snapshot. Device enrollment additionally requires
+  a single-use invitation bound to the device owner, supplied in the JSON body. Main keeps its digest
+  in memory until use, expiry or revocation. [Device enrollment](REST_API.md#device-enrollment-for-a-panel-or-external-service)
 - **Isolated node control**: child enrollment and configuration delivery run
   over authenticated service WireGuard on the shared UDP port, independently of
   HTTP REST. External HTTP cannot dispatch internal node RPCs (issuing an
@@ -62,10 +64,15 @@ advisory ID and reachable code paths if known).
   TLS or SSH) for end-to-end secrecy.
 - Each server generates and keeps its own permanent service and gateway private
   keys. Recovering a child's identity requires that child's backup. `main`
-  also stores the device private keys it generates and the private key for
-  each user network on each serving `entry`.
+  holds the tenant keys for the user networks on each serving `entry` and
+  the provider credentials required by configured egresses.
+- Devices generate their WireGuard key locally and register the public half. Encrypted device pairs use an additional independently confirmed
+  WireGuard key at each endpoint. The home entries can inspect only the outer
+  transport of these pairs. The Linux client guard confines the native socket
+  and blocks plaintext fallback for the pair's host routes. Load it at boot for
+  protection before the VPN starts. [Device pairing](DEVICE_PAIRS.md)
 - Secrets are stored unencrypted on disk. Private directories use mode `0700`
-  and secret files use `0600`. Protect backups, exported client configs and
+  and secret files use `0600`. Protect backups, locally built device profiles and
   remote admin profiles. Use `--invitation-stdin` to keep join invitations
   out of command arguments and shell history.
 - A disconnected child keeps enforcing its last applied policy. A revocation
@@ -75,6 +82,26 @@ advisory ID and reachable code paths if known).
 - Only Linux x86-64 servers are supported. Real multi-host deployment and
   production load testing are not yet verified (see the [backlog](BACKLOG.md)).
   No long-term support, backport policy or response SLA is currently defined.
+
+## Upgrading a main that generated device keys
+
+Before upgrading, check that each device has its working native profile or
+private key. Plan to register a fresh key on any device that relied on main
+as its only copy.
+
+On first opening a v6 or v7 management snapshot, the new main rewrites
+its active state atomically to remove the stored device private keys. Public
+registrations, device IDs, tunnel addresses and the routing revision survive.
+The new storage version is v8. Older main binaries cannot open that file.
+An installed native profile with the matching key continues working. A device
+without its private key must generate a new one and register again.
+
+The migration records the public identities of the device keys present in
+that snapshot and excludes them from new registrations and encrypted device
+pairs. Keys deleted before that snapshot cannot be identified this way. To use
+pairing, register a fresh device-generated key. Old backups, exported profiles
+and filesystem snapshots may still contain the previous private key. The
+migration only rewrites the active management state file.
 
 ## Reporting a vulnerability
 

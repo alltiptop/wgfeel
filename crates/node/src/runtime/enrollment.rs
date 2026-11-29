@@ -234,7 +234,6 @@ impl Runtime {
             status: 200,
             generation: None,
             body: body.to_string().into_bytes(),
-            is_config: false,
         }
     }
     pub fn configured(&mut self, result: Result<(), LocalError>) {
@@ -277,7 +276,6 @@ impl Runtime {
                 status: 200,
                 generation: None,
                 body: request.body.to_vec(),
-                is_config: false,
             };
         }
         updates.handle_join(store, gateway, request, &session.management, &session.pin)

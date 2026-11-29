@@ -19,6 +19,9 @@ All six `main`/`child` × `entry`/`relay`/`off` combinations are supported.
 Relays receive public routing policy for their assigned networks, never tenant
 private keys. `off` nodes receive neither user-network scope nor tenant keys.
 An `entry` `main` can serve devices directly with no separate child host.
+Main stores device registrations as public keys, assigned addresses and metadata.
+The native profile is assembled on the device from its private key and the public
+parameters issued by main.
 
 ## Two separate APIs
 
@@ -77,6 +80,13 @@ clients: phone <==> entry A <==> laptop
 Between entries, tenant packets stay encrypted across intermediate relays;
 relays see only public routing/ACL metadata for their assigned networks. This
 protects transit across relays, not device-to-device end-to-end secrecy.
+
+For an explicitly authorized **device pair**, the payload crossing those same
+links is itself a native WireGuard datagram encrypted between the two devices.
+Their local Rust bridges handle authenticated access to their respective entries
+on the ordinary public UDP port. Pair authorization is scoped to the network,
+both devices and both ACL directions. The destination device verifies its
+independently confirmed peer key. [Device-pair transport and setup](DEVICE_PAIRS.md)
 
 ## Directed UDP broadcast
 

@@ -27,8 +27,8 @@ pub(super) struct AddDevice {
     pub name: String,
     /// Optional description shown in the device's metadata.
     pub description: Option<String>,
-    /// Base64 WireGuard public key. Omit to have main generate the key pair.
-    pub public_key: Option<String>,
+    /// Base64 WireGuard public key generated on the device.
+    pub public_key: String,
     /// Preferred entry node ID. Omit to select an eligible node automatically.
     pub gateway: Option<String>,
     /// Tunnel IP addresses. An empty list requests automatic allocation.
@@ -135,6 +135,8 @@ pub(super) struct GatewayDelivery<'a> {
     pub desired: u64,
     /// Last revision acknowledged by the node, if any.
     pub acknowledged: Option<u64>,
+    /// Device-pair support reported with the latest authenticated acknowledgment.
+    pub device_pairs_supported: Option<bool>,
     pub status: DeliveryStatus,
 }
 #[derive(Serialize, JsonSchema)]
@@ -159,6 +161,12 @@ pub(super) struct User<'a> {
     pub broadcast: bool,
     pub devices: Vec<DeviceView<'a>>,
 }
+#[derive(Serialize, JsonSchema)]
+pub(super) struct DevicePairs<'a> {
+    /// Canonically ordered pairs of device IDs in this user's network.
+    pub pairs: &'a [[DeviceId; 2]],
+}
+
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Devices<'a> {
     pub devices: Vec<DeviceView<'a>>,
@@ -227,10 +235,20 @@ pub(super) struct GatewayTenant<'a> {
     pub public_key: &'a DevicePublicKey,
 }
 
-/// Send exactly the two bytes `{}` as the request body.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// An empty JSON object.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub(super) struct EmptyObject {}
+
+impl<'de> Deserialize<'de> for EmptyObject {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let map = std::collections::BTreeMap::<String, serde::de::IgnoredAny>::deserialize(de)?;
+        if !map.is_empty() {
+            return Err(serde::de::Error::custom("expected an empty object"));
+        }
+        Ok(Self {})
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

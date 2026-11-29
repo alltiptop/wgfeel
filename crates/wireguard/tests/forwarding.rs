@@ -18,6 +18,10 @@ use wgfeel_wireguard::{
     UdpTransport, WireGuardError,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "forwarding/native_pair.rs"]
+mod native_pair;
+
 fn network(name: &str) -> NetworkId {
     NetworkId::new(name).unwrap()
 }
@@ -130,6 +134,14 @@ impl Fixture {
         local: &[&str],
         link_local_device: Option<&str>,
     ) -> Self {
+        Self::configured(policy, local, link_local_device, false)
+    }
+    fn configured(
+        policy: Policy,
+        local: &[&str],
+        link_local_device: Option<&str>,
+        pair: bool,
+    ) -> Self {
         let specifications = [
             ("alpha", 1, 1),
             ("beta", 2, 2),
@@ -165,7 +177,14 @@ impl Fixture {
                         Device::new(device(name), public(key), addresses).unwrap()
                     })
                     .collect();
-                Network::new(network(net), devices).unwrap()
+                let network = Network::new(network(net), devices).unwrap();
+                if pair && *net == "alpha" {
+                    network
+                        .with_device_pairs(vec![[device("first"), device("second")]])
+                        .unwrap()
+                } else {
+                    network
+                }
             })
             .collect();
         let assignment = GatewayAssignment::new(
@@ -380,6 +399,115 @@ fn authenticated_ipv4_ipv6_tcp_udp_and_icmp_are_forwarded_with_one_hop_decrement
         for protocol in protocols {
             fixture.forward(0, 1, &packet(v6, source, destination, protocol, 2));
             fixture.forward(1, 0, &packet(v6, destination, source, protocol, 64));
+        }
+    }
+}
+
+#[test]
+fn an_admitted_device_socket_cannot_authenticate_its_other_wireguard_peer() {
+    let mut fixture = Fixture::new(
+        Policy::new(vec![], both_directions("alpha"), vec![]),
+        &["alpha"],
+    );
+    fixture.establish(0);
+    let mut sibling = RawPeer::new("alpha", "first", 23, 24, 40201);
+    let mut unrelated = RawPeer::new("alpha", "other", 57, 24, 40202);
+    let destination = RawPeer::new("alpha", "second", 24, 23, 40203);
+    let admitted = fixture.peers[0].address;
+    for initiation in [sibling.initiation(), unrelated.initiation()] {
+        // Both ordinary peers generated valid initiations for the same recipient.
+        // Public-key MAC admission selects that recipient for either message.
+        assert!(
+            destination
+                .limiter
+                .verify_packet(admitted, Packet::copy_from(&initiation))
+                .is_ok()
+        );
+        assert!(matches!(
+            fixture
+                .gateway
+                .receive_local_datagram(admitted, &initiation),
+            Err(ForwardError::WireGuard(WireGuardError::Protocol))
+        ));
+        assert_eq!(
+            fixture
+                .gateway
+                .endpoint(&fixture.peers[0].context, &fixture.peers[0].id)
+                .unwrap(),
+            Some(admitted)
+        );
+    }
+}
+
+// One complete v1 carrier, encoded independently from the client implementation.
+fn single_pair_carrier(inner: &[u8]) -> Vec<u8> {
+    let mut carrier = vec![0; 48 + inner.len()];
+    let len = carrier.len() as u16;
+    carrier[0] = 0x45;
+    carrier[2..4].copy_from_slice(&len.to_be_bytes());
+    carrier[6] = 0x40;
+    carrier[8..10].copy_from_slice(&[64, 17]);
+    carrier[12..20].copy_from_slice(&[10, 1, 0, 1, 10, 1, 0, 2]);
+    for port in [20, 22] {
+        carrier[port..port + 2].copy_from_slice(&49732u16.to_be_bytes());
+    }
+    carrier[24..26].copy_from_slice(&(len - 20).to_be_bytes());
+    carrier[28..36].copy_from_slice(b"WGFPAIR\x01");
+    carrier[44..46].copy_from_slice(&(inner.len() as u16).to_be_bytes());
+    carrier[48..].copy_from_slice(inner);
+    repair_ipv4(&mut carrier);
+    let mut pseudo = carrier[12..20].to_vec();
+    pseudo.extend_from_slice(&[0, 17]);
+    pseudo.extend_from_slice(&(len - 20).to_be_bytes());
+    pseudo.extend_from_slice(&carrier[20..]);
+    let sum = checksum(&pseudo);
+    carrier[26..28].copy_from_slice(&(if sum == 0 { u16::MAX } else { sum }).to_be_bytes());
+    carrier
+}
+
+#[test]
+fn entry_sees_only_the_enclosed_handshake_and_checks_the_pair_in_both_directions() {
+    let mut peer = RawPeer::new("alpha", "first", 51, 52, 40301);
+    let initiation = peer.initiation();
+    let carrier = single_pair_carrier(&initiation);
+    for (paired, rules, allowed) in [
+        (false, both_directions("alpha"), false),
+        (true, vec![allow("alpha", "first", "second")], false),
+        (true, both_directions("alpha"), true),
+    ] {
+        let mut fixture =
+            Fixture::configured(Policy::new(vec![], rules, vec![]), &["alpha"], None, paired);
+        fixture.establish(0);
+        fixture.establish(1);
+        let source = &mut fixture.peers[0];
+        let observation = source.encrypt(&carrier);
+        let Some(DatagramEvent::Plaintext {
+            context,
+            peer,
+            packet,
+        }) = fixture
+            .gateway
+            .receive_datagram(source.address, &observation)
+            .unwrap()
+        else {
+            panic!("entry must authenticate the outer session");
+        };
+        assert_eq!((context, peer), (source.context.clone(), source.id.clone()));
+        assert_eq!(packet.as_bytes(), carrier);
+        assert_eq!(&packet.as_bytes()[48..], initiation);
+        if allowed {
+            fixture.forward(0, 1, &carrier);
+            let mut malformed = carrier.to_vec();
+            malformed[35] = 0;
+            assert!(matches!(
+                fixture.submit(0, &malformed),
+                Err(ForwardError::Denied)
+            ));
+        } else {
+            assert!(matches!(
+                fixture.submit(0, &carrier),
+                Err(ForwardError::Denied)
+            ));
         }
     }
 }

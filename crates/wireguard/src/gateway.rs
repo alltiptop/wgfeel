@@ -735,11 +735,17 @@ pub(crate) fn local_contexts<'a>(
             .devices()
             .iter()
             .filter(|device| device.gateway().is_none_or(|home| home == local_node_id))
-            .map(|device| PeerConfig {
-                id: PeerId::Device(device.id().clone()),
-                public_key: device.public_key().clone(),
+            .map(|device| {
+                // Older snapshots can encode the same X25519 coordinate differently.
+                // Peer validation below still checks uniqueness and contributory DH.
+                let public_key = DevicePublicKey::new(device.public_key().x25519_coordinate())
+                    .map_err(|_| WireGuardError::InvalidPeerKey)?;
+                Ok(PeerConfig {
+                    id: PeerId::Device(device.id().clone()),
+                    public_key,
+                })
             })
-            .collect();
+            .collect::<Result<_, WireGuardError>>()?;
         peers.extend(
             projection
                 .mesh()

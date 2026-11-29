@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{fs, os::unix::fs::PermissionsExt};
 use wgfeel_core::*;
-use wgfeel_management::{ManagementService, Request, Response};
+use wgfeel_management::{ManagementService, ProfileParameters, Request, Response};
 use wgfeel_store::ManagementStore;
 fn get(service: &mut ManagementService, path: &str) -> Response {
     service.handle_local(Request {
@@ -44,8 +44,7 @@ fn change(
         .to_owned()
 }
 #[test]
-fn private_lan_provisioning_exports_persistent_native_configs_without_leaking_device_keys_to_nodes()
-{
+fn private_lan_provisioning_preserves_public_parameters_and_scopes_tenant_keys_to_nodes() {
     let root = std::env::temp_dir().join(format!("wgfeel-provisioning-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -97,7 +96,7 @@ fn private_lan_provisioning_exports_persistent_native_configs_without_leaking_de
             &mut revision,
             "POST",
             "/api/v1/gateways",
-            serde_json::json!({"id":id,"public_key":STANDARD.encode([key;32]),"gateway_public_key":STANDARD.encode([key+100;32]),"endpoint":endpoint}),
+            serde_json::json!({"id":id,"public_key":STANDARD.encode([key;32]),"gateway_public_key":STANDARD.encode([key+40;32]),"endpoint":endpoint}),
         );
     }
     let alice = change(
@@ -115,64 +114,88 @@ fn private_lan_provisioning_exports_persistent_native_configs_without_leaking_de
         serde_json::json!({"name":"Bob"}),
     );
     let mut devices = Vec::new();
-    for (user, name, gateway, addresses) in [
-        (&alice, "phone", "one", vec![]),
-        (&alice, "laptop", "two", vec![]),
-        (&bob, "phone", "two", vec![]),
-        (&alice, "custom", "edge-3", vec!["10.77.0.4"]),
+    for (user, name, gateway, addresses, seed) in [
+        (&alice, "phone", "one", vec![], 181),
+        (&alice, "laptop", "two", vec![], 182),
+        (&bob, "phone", "two", vec![], 183),
+        (&alice, "custom", "edge-3", vec!["10.77.0.4"], 184),
     ] {
         devices.push(change(
             &mut service,
             &mut revision,
             "POST",
             &format!("/api/v1/users/{user}/devices"),
-            serde_json::json!({"name":name,"gateway":gateway,"addresses":addresses}),
+            serde_json::json!({"name":name,"gateway":gateway,"addresses":addresses,"public_key":STANDARD.encode(wgfeel_test_support::fixture_public(&[seed;32]).as_bytes())}),
         ));
     }
     let unique: std::collections::BTreeSet<_> = devices.iter().chain([&alice, &bob]).collect();
     assert_eq!(unique.len(), 6);
-    let config_path = format!("/api/v1/users/{alice}/devices/{}/config", devices[0]);
-    let exported = get(&mut service, &config_path);
-    assert_eq!(exported.status, 200);
-    let text = std::str::from_utf8(&exported.body).unwrap();
-    assert!(text.contains("[Interface]\nPrivateKey = "));
-    assert!(text.contains("Endpoint = 192.0.2.1:51820"));
-    assert!(text.contains("Address = 10.203.0.2/16, fd77:77::2/128\n"));
-    assert!(text.contains("# Split DNS: feel.internal via 10.203.0.1\n"));
-    assert!(!text.lines().any(|line| line.starts_with("DNS =")));
-    assert!(text.contains(&format!("# User: Alice ({alice})\n")));
-    assert!(text.contains(&format!("# Device: phone ({})\n", devices[0])));
-    assert!(text.contains("# available at phone.feel.internal\n"));
-    assert!(text.contains("AllowedIPs = 10.203.0.0/16, fd77:77::/64, 10.77.0.4/32\n"));
-    assert!(exported.is_config);
-    assert_eq!(text.lines().filter(|line| *line == "[Peer]").count(), 3);
-    assert!(text.contains("# Node: one\n[Peer]\n"));
-    assert!(text.contains("# IPv4\nEndpoint = 192.0.2.1:51820\n"));
-    assert!(text.contains("# IPv4\nEndpoint = 192.0.2.2:51820\n"));
-    assert!(text.contains("# IPv4\n# Endpoint = 192.0.2.3:51820\n# IPv6\nEndpoint = [2001:db8::3]:51820\n# Endpoint = [2001:db8::4]:51821\n"));
-    for (index, address) in [(1, "10.203.0.3/16, fd77:77::3/128"), (3, "10.77.0.4/32")] {
-        let response = get(
-            &mut service,
-            &format!("/api/v1/users/{alice}/devices/{}/config", devices[index]),
-        );
+    let profile_path = |index: usize| {
+        format!(
+            "/api/v1/users/{alice}/devices/{}/profile-parameters",
+            devices[index]
+        )
+    };
+    let parameters = |service: &mut ManagementService, index| {
+        let response = get(service, &profile_path(index));
         assert_eq!(response.status, 200);
-        let config = std::str::from_utf8(&response.body).unwrap();
-        assert!(config.contains(&format!("Address = {address}\n")));
-        if index == 3 {
-            assert!(config.contains("# Node: oslo.example (edge-3)\n[Peer]\n"));
-            assert!(config.contains("# IPv4\n# Endpoint = 192.0.2.3:51820\n# IPv6\nEndpoint = [2001:db8::3]:51820\n# Endpoint = [2001:db8::4]:51821\n"));
-            assert_eq!(
-                config
-                    .lines()
-                    .filter(|line| line.starts_with("AllowedIPs = "))
-                    .count(),
-                1
-            );
-            let home = config.split("\n# Node: ").nth(1).unwrap();
-            assert!(home.starts_with("oslo.example (edge-3)\n"));
-            assert!(home.lines().any(|line| line.starts_with("AllowedIPs = ")));
-        }
+        ProfileParameters::from_json(&response.body).unwrap()
+    };
+    let first = parameters(&mut service, 0);
+    let profile = first.fields();
+    assert_eq!(
+        profile.device_public_key,
+        wgfeel_test_support::fixture_public(&[181; 32])
+    );
+    assert_eq!(profile.user_id.as_str(), alice);
+    assert_eq!(profile.device_id.as_str(), devices[0]);
+    assert_eq!(profile.hostname.as_deref(), Some("phone"));
+    assert_eq!(profile.internal_dns.to_string(), "10.203.0.1");
+    assert!(profile.dns.is_empty());
+    assert_eq!(profile.peers.len(), 3);
+    assert_eq!(profile.peers[0].node_id.as_str(), "one");
+    assert_eq!(profile.peers[0].endpoints[0].to_string(), "192.0.2.1:51820");
+    assert_eq!(
+        profile.peers[0]
+            .allowed_ips
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["10.203.0.0/16", "fd77:77::/64", "10.77.0.4/32"]
+    );
+    for (index, addresses) in [
+        (0, vec!["10.203.0.2", "fd77:77::2"]),
+        (1, vec!["10.203.0.3", "fd77:77::3"]),
+        (3, vec!["10.77.0.4"]),
+    ] {
+        let profile = parameters(&mut service, index);
+        assert_eq!(
+            profile
+                .addresses()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            addresses
+        );
     }
+    let custom = parameters(&mut service, 3);
+    let peers = &custom.fields().peers;
+    assert_eq!(peers[0].node_id.as_str(), "edge-3");
+    assert_eq!(peers[0].hostname.as_deref(), Some("oslo.example"));
+    assert_eq!(
+        peers[0]
+            .endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [
+            "[2001:db8::3]:51820",
+            "192.0.2.3:51820",
+            "[2001:db8::4]:51821"
+        ]
+    );
+    assert!(!peers[0].allowed_ips.is_empty());
+    assert!(peers[1..].iter().all(|p| p.allowed_ips.is_empty()));
     let a = Endpoint::new(
         NetworkId::new(&alice).unwrap(),
         DeviceId::new(&devices[0]).unwrap(),
@@ -201,48 +224,24 @@ fn private_lan_provisioning_exports_persistent_native_configs_without_leaking_de
     }
     assert_eq!(routing.config().decision(&a, &laptop), Action::Allow);
     assert_eq!(routing.config().decision(&a, &b), Action::Deny);
-    let private = snapshot
-        .secrets()
-        .device(
-            &ClientId::new(&alice).unwrap(),
-            &DeviceId::new(&devices[0]).unwrap(),
-        )
-        .unwrap()
-        .expose_bytes();
-    assert!(text.contains(&STANDARD.encode(private)));
     for node in routing.assignments() {
         assert_eq!(node.tenants().len(), 2);
+        let peer = profile
+            .peers
+            .iter()
+            .find(|p| &p.node_id == node.recipient())
+            .unwrap();
+        assert_eq!(peer.endpoints, node.endpoints());
+        assert_eq!(peer.hostname.as_deref(), node.hostname());
+        assert_eq!(
+            peer.allowed_ips.is_empty(),
+            node.recipient().as_str() != "one"
+        );
         for tenant in node.tenants() {
-            let key = STANDARD.encode(tenant.public_key().as_bytes());
-            if tenant.network().as_str() == alice {
-                let name = node.hostname().unwrap_or(node.recipient().as_str());
-                let block = text
-                    .split("\n# Node: ")
-                    .skip(1)
-                    .find(|block| block.starts_with(name))
-                    .unwrap();
-                assert!(block.contains(&format!("\n[Peer]\nPublicKey = {key}\n")));
-                assert_eq!(
-                    block
-                        .lines()
-                        .filter(|line| line.starts_with("Endpoint = "))
-                        .count(),
-                    1
-                );
-                let assigned = node.recipient().as_str() == "one";
-                assert_eq!(
-                    block.lines().any(|line| line.starts_with("AllowedIPs = ")),
-                    assigned
-                );
-                assert_eq!(
-                    block
-                        .lines()
-                        .any(|line| line.starts_with("PersistentKeepalive = ")),
-                    assigned
-                );
-            } else {
-                assert!(!text.contains(&key));
-            }
+            assert_eq!(
+                &peer.public_key == tenant.public_key(),
+                tenant.network().as_str() == alice
+            );
         }
         let delivery = snapshot
             .delivery(&routing.project_mesh_for(node.recipient()).unwrap())
@@ -250,7 +249,7 @@ fn private_lan_provisioning_exports_persistent_native_configs_without_leaking_de
         assert!(
             !std::str::from_utf8(&delivery)
                 .unwrap()
-                .contains(&serde_json::to_string(private).unwrap())
+                .contains(&serde_json::to_string(&[181; 32]).unwrap())
         );
     }
     drop(snapshot);
@@ -271,7 +270,11 @@ fn private_lan_provisioning_exports_persistent_native_configs_without_leaking_de
         let projected = routing.project_mesh_for(node.recipient()).unwrap();
         assert_eq!(projected.config().decision(&a, &laptop), Action::Deny);
     }
-    assert_eq!(get(&mut service, &config_path).body, exported.body);
+    let persisted = parameters(&mut service, 0);
+    assert_eq!(persisted.revision(), revision);
+    let mut expected = serde_json::to_value(&first).unwrap();
+    expected["revision"] = revision.into();
+    assert_eq!(serde_json::to_value(&persisted).unwrap(), expected);
     drop(snapshot);
     change(
         &mut service,
@@ -297,18 +300,7 @@ fn private_lan_provisioning_exports_persistent_native_configs_without_leaking_de
         &format!("/api/v1/users/{alice}/devices/{}", devices[0]),
         serde_json::Value::Null,
     );
-    assert_eq!(get(&mut service, &config_path).status, 404);
-    assert!(
-        service
-            .delivery_snapshot()
-            .unwrap()
-            .secrets()
-            .device(
-                &ClientId::new(&alice).unwrap(),
-                &DeviceId::new(&devices[0]).unwrap()
-            )
-            .is_none()
-    );
+    assert_eq!(get(&mut service, &profile_path(0)).status, 404);
     drop(service);
     fs::remove_dir_all(root).unwrap();
 }

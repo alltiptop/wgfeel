@@ -29,7 +29,7 @@
             }
           }
         },
-        "description": "Missing or invalid administrator bearer token.",
+        "description": "Missing or invalid bearer token for this operation.",
         "headers": {
           "WWW-Authenticate": {
             "required": true,
@@ -371,6 +371,26 @@
         "required": [
           "name",
           "description"
+        ],
+        "type": "object"
+      },
+      "DevicePairs": {
+        "properties": {
+          "pairs": {
+            "description": "Canonically ordered pairs of device IDs in this user's network.",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pairs"
         ],
         "type": "object"
       },
@@ -948,6 +968,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "device_pairs_supported": {
+            "description": "Device-pair support reported with the latest authenticated acknowledgment.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -959,6 +986,7 @@
           "id",
           "desired",
           "acknowledged",
+          "device_pairs_supported",
           "status"
         ],
         "type": "object"
@@ -1030,6 +1058,24 @@
         "description": "Canonical CIDR. The network address is masked even for input with host bits.",
         "type": "string"
       },
+      "Issued": {
+        "properties": {
+          "expires_in_seconds": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "token": {
+            "description": "Returned once. Only the intended device should receive this credential.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "expires_in_seconds"
+        ],
+        "type": "object"
+      },
       "IssuedInvitation": {
         "properties": {
           "expires_at": {
@@ -1058,6 +1104,20 @@
         "properties": {
           "broadcast": {
             "type": "boolean"
+          },
+          "device_pairs": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "devices": {
             "items": {
@@ -1118,6 +1178,132 @@
         ],
         "type": "object"
       },
+      "ProfileParameters": {
+        "additionalProperties": false,
+        "properties": {
+          "addresses": {
+            "description": "Device interface IPs. Native profiles use /16 for the internal IPv4 LAN\nand a host prefix for other addresses.",
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 1,
+            "type": "array"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "device_public_key": {
+            "description": "Registered WireGuard public key, in standard base64.",
+            "type": "string"
+          },
+          "dns": {
+            "description": "System-wide DNS servers, when selected by the user's egress policy.",
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "internal_dns": {
+            "description": "Resolver for feel.internal.",
+            "format": "ip",
+            "type": "string"
+          },
+          "mtu": {
+            "format": "uint16",
+            "maximum": 1280,
+            "minimum": 1280,
+            "type": "integer"
+          },
+          "network_id": {
+            "type": "string"
+          },
+          "peers": {
+            "description": "The first peer is the assigned home entry and owns all allowed prefixes.",
+            "items": {
+              "$ref": "#/components/schemas/ProfilePeer"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Configuration revision of every field in this response.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "split_dns": {
+            "description": "Additional per-zone resolvers, listed as comments in native profiles.",
+            "items": {
+              "$ref": "#/components/schemas/SplitDns"
+            },
+            "type": "array"
+          },
+          "user_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "user_id",
+          "network_id",
+          "device_id",
+          "device_public_key",
+          "addresses",
+          "hostname",
+          "mtu",
+          "dns",
+          "internal_dns",
+          "split_dns",
+          "peers"
+        ],
+        "type": "object"
+      },
+      "ProfilePeer": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_ips": {
+            "items": {
+              "$ref": "#/components/schemas/IpPrefix"
+            },
+            "type": "array"
+          },
+          "endpoints": {
+            "description": "The first address is the preferred endpoint.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "public_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "hostname",
+          "public_key",
+          "endpoints",
+          "allowed_ips"
+        ],
+        "type": "object"
+      },
       "RotatedToken": {
         "properties": {
           "token": {
@@ -1146,6 +1332,26 @@
           "source",
           "destination",
           "action"
+        ],
+        "type": "object"
+      },
+      "SplitDns": {
+        "additionalProperties": false,
+        "properties": {
+          "servers": {
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "zone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "zone",
+          "servers"
         ],
         "type": "object"
       },
@@ -1446,6 +1652,107 @@
           }
         },
         "summary": "Read the public management configuration at the current revision."
+      }
+    },
+    "/api/v1/device-enrollment": {
+      "post": {
+        "description": "Authenticate with the administrator bearer. Send device_token and public_key in JSON. Include name when it was not preset. Main selects the owner from the single-use invitation.",
+        "operationId": "redeem_device_invitation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "device_token": {
+                    "description": "Single-use invitation that selects the owner of this device.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Required if the invitation has no preset name.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "public_key": {
+                    "description": "Base64 public key generated on the registering device.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "device_token",
+                  "public_key"
+                ],
+                "title": "Claim",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileParameters"
+                }
+              }
+            },
+            "description": "Register one device and receive its public WireGuard profile parameters.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted current configuration revision.",
+                "required": true,
+                "schema": {
+                  "examples": [
+                    "\"7\""
+                  ],
+                  "pattern": "^\"[1-9][0-9]*\"$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "411": {
+            "$ref": "#/components/responses/Error411"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Register one device and receive its public WireGuard profile parameters."
       }
     },
     "/api/v1/distribution": {
@@ -3474,6 +3781,452 @@
         "summary": "Set the user's default directed broadcast policy."
       }
     },
+    "/api/v1/users/{user}/device-invitations": {
+      "post": {
+        "description": "Issuing the token does not create a device. Transfer it privately to its intended owner.",
+        "operationId": "issue_device_invitation",
+        "parameters": [
+          {
+            "description": "The user ID.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ETag of the configuration revision expected by the caller.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "examples": [
+                "\"7\""
+              ],
+              "pattern": "^\"[1-9][0-9]*\"$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "broadcast": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "description": "Optional device name chosen by the administrator. Otherwise supply it at registration.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "title": "Options",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issued"
+                }
+              }
+            },
+            "description": "Issue a single-use token to register one device for this user.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted current configuration revision.",
+                "required": true,
+                "schema": {
+                  "examples": [
+                    "\"7\""
+                  ],
+                  "pattern": "^\"[1-9][0-9]*\"$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "411": {
+            "$ref": "#/components/responses/Error411"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Issue a single-use token to register one device for this user."
+      }
+    },
+    "/api/v1/users/{user}/device-pairs": {
+      "get": {
+        "operationId": "list_device_pairs",
+        "parameters": [
+          {
+            "description": "The user ID.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicePairs"
+                }
+              }
+            },
+            "description": "List the user's desired device pairs.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted current configuration revision.",
+                "required": true,
+                "schema": {
+                  "examples": [
+                    "\"7\""
+                  ],
+                  "pattern": "^\"[1-9][0-9]*\"$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List the user's desired device pairs."
+      }
+    },
+    "/api/v1/users/{user}/device-pairs/{first}/{second}": {
+      "delete": {
+        "operationId": "remove_device_pair",
+        "parameters": [
+          {
+            "description": "The user ID.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The first ID.",
+            "in": "path",
+            "name": "first",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The second ID.",
+            "in": "path",
+            "name": "second",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ETag of the configuration revision expected by the caller.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "examples": [
+                "\"7\""
+              ],
+              "pattern": "^\"[1-9][0-9]*\"$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeReceipt"
+                }
+              }
+            },
+            "description": "Revoke the device pair in either ID order.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted current configuration revision.",
+                "required": true,
+                "schema": {
+                  "examples": [
+                    "\"7\""
+                  ],
+                  "pattern": "^\"[1-9][0-9]*\"$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Revoke the device pair in either ID order."
+      },
+      "put": {
+        "operationId": "enable_device_pair",
+        "parameters": [
+          {
+            "description": "The user ID.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The first ID.",
+            "in": "path",
+            "name": "first",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The second ID.",
+            "in": "path",
+            "name": "second",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ETag of the configuration revision expected by the caller.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "examples": [
+                "\"7\""
+              ],
+              "pattern": "^\"[1-9][0-9]*\"$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "An empty JSON object.",
+                "title": "EmptyObject",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeReceipt"
+                }
+              }
+            },
+            "description": "Enable a pair of externally keyed devices in this user's network.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted current configuration revision.",
+                "required": true,
+                "schema": {
+                  "examples": [
+                    "\"7\""
+                  ],
+                  "pattern": "^\"[1-9][0-9]*\"$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "411": {
+            "$ref": "#/components/responses/Error411"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Enable a pair of externally keyed devices in this user's network."
+      }
+    },
     "/api/v1/users/{user}/devices": {
       "get": {
         "operationId": "list_devices",
@@ -3544,6 +4297,7 @@
         "summary": "List the user's device IDs, addresses and metadata."
       },
       "post": {
+        "description": "Fetch profile-parameters for the new device ID to build its profile locally.",
         "operationId": "create_device",
         "parameters": [
           {
@@ -3611,15 +4365,13 @@
                     "type": "string"
                   },
                   "public_key": {
-                    "description": "Base64 WireGuard public key. Omit to have main generate the key pair.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
+                    "description": "Base64 WireGuard public key generated on the device.",
+                    "type": "string"
                   }
                 },
                 "required": [
-                  "name"
+                  "name",
+                  "public_key"
                 ],
                 "title": "AddDevice",
                 "type": "object"
@@ -3637,7 +4389,7 @@
                 }
               }
             },
-            "description": "Provision a device in the user's network.",
+            "description": "Register a device in the user's network using its public WireGuard key.",
             "headers": {
               "ETag": {
                 "description": "Quoted current configuration revision.",
@@ -3698,7 +4450,7 @@
             "$ref": "#/components/responses/ApiError"
           }
         },
-        "summary": "Provision a device in the user's network."
+        "summary": "Register a device in the user's network using its public WireGuard key."
       }
     },
     "/api/v1/users/{user}/devices/{device}": {
@@ -4097,9 +4849,9 @@
         "summary": "Set the device override. Null restores inheritance."
       }
     },
-    "/api/v1/users/{user}/devices/{device}/config": {
+    "/api/v1/users/{user}/devices/{device}/profile-parameters": {
       "get": {
-        "operationId": "device_config",
+        "operationId": "device_profile_parameters",
         "parameters": [
           {
             "description": "The user ID.",
@@ -4125,14 +4877,13 @@
         "responses": {
           "200": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "description": "WireGuard configuration text containing the device private key.",
-                  "type": "string"
+                  "$ref": "#/components/schemas/ProfileParameters"
                 }
               }
             },
-            "description": "Export a WireGuard profile containing the device's private key.",
+            "description": "Get the public WireGuard profile parameters for one registered device at the current revision.",
             "headers": {
               "ETag": {
                 "description": "Quoted current configuration revision.",
@@ -4181,104 +4932,7 @@
             "$ref": "#/components/responses/ApiError"
           }
         },
-        "summary": "Export a WireGuard profile containing the device's private key."
-      }
-    },
-    "/api/v1/users/{user}/devices/{device}/config/{network}": {
-      "get": {
-        "operationId": "network_device_config",
-        "parameters": [
-          {
-            "description": "The user ID.",
-            "in": "path",
-            "name": "user",
-            "required": true,
-            "schema": {
-              "pattern": "^[A-Za-z0-9_-]{1,64}$",
-              "type": "string"
-            }
-          },
-          {
-            "description": "The device ID.",
-            "in": "path",
-            "name": "device",
-            "required": true,
-            "schema": {
-              "pattern": "^[A-Za-z0-9_-]{1,64}$",
-              "type": "string"
-            }
-          },
-          {
-            "description": "The network ID.",
-            "in": "path",
-            "name": "network",
-            "required": true,
-            "schema": {
-              "pattern": "^[A-Za-z0-9_-]{1,64}$",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "description": "WireGuard configuration text containing the device private key.",
-                  "type": "string"
-                }
-              }
-            },
-            "description": "Export the device's private WireGuard profile for the specified network.",
-            "headers": {
-              "ETag": {
-                "description": "Quoted current configuration revision.",
-                "required": true,
-                "schema": {
-                  "examples": [
-                    "\"7\""
-                  ],
-                  "pattern": "^\"[1-9][0-9]*\"$",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "431": {
-            "$ref": "#/components/responses/Error431"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "$ref": "#/components/responses/ApiError"
-          }
-        },
-        "summary": "Export the device's private WireGuard profile for the specified network."
+        "summary": "Get the public WireGuard profile parameters for one registered device at the current revision."
       }
     },
     "/api/v1/users/{user}/egresses": {
@@ -4863,7 +5517,7 @@
             "application/json": {
               "schema": {
                 "additionalProperties": false,
-                "description": "Send exactly the two bytes `{}` as the request body.",
+                "description": "An empty JSON object.",
                 "title": "EmptyObject",
                 "type": "object"
               }
@@ -4977,7 +5631,7 @@
             "application/json": {
               "schema": {
                 "additionalProperties": false,
-                "description": "Send exactly the two bytes `{}` as the request body.",
+                "description": "An empty JSON object.",
                 "title": "EmptyObject",
                 "type": "object"
               }

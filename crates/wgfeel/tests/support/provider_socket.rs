@@ -192,7 +192,7 @@ fn provider_udp_roundtrip_survives_a_move_from_main_to_child() {
         &manager.state(),
         "POST",
         &format!("/api/v1/users/{user}/devices"),
-        json!({"name":"phone", "gateway":"management"}),
+        json!({"name":"phone", "gateway":"management", "public_key":new_device_key(&manager, user, "phone")}),
     );
     let egress = api::json(
         &manager.state(),
@@ -208,7 +208,7 @@ fn provider_udp_roundtrip_survives_a_move_from_main_to_child() {
         "management",
         egress["generation"].as_u64().unwrap(),
     );
-    let mut client = Client::from_config(&exported(&manager, "alice", "phone"));
+    let mut client = Client::from_config(&native_profile(&manager, "alice", "phone"));
     client.establish();
     provider.exchange(&mut client, 17);
 

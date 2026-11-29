@@ -1,8 +1,8 @@
 //! The same declarations match incoming requests and describe the public API.
 use super::{
-    ApiError, ManagementService, Request, Response, http,
+    ApiError, ManagementService, ProfileParameters, Request, Response, http,
     models::*,
-    openapi::{self, ApiDocument, Payload, PublicConfig, WireGuardProfile},
+    openapi::{self, ApiDocument, CredentialPayload, Payload, PublicConfig},
     operations::Context,
 };
 use serde::Deserialize;
@@ -23,6 +23,7 @@ pub(super) enum Kind {
     Delete,
     Suspension,
     Invite,
+    Redeem,
     Rotate,
 }
 impl Kind {
@@ -36,12 +37,12 @@ impl Kind {
     }
     pub fn status(self) -> u16 {
         match self {
-            Self::Create | Self::Suspension | Self::Invite => 201,
+            Self::Create | Self::Suspension | Self::Invite | Self::Redeem => 201,
             _ => 200,
         }
     }
     pub fn requires_revision(self) -> bool {
-        !matches!(self, Self::Read | Self::Invite)
+        !matches!(self, Self::Read | Self::Invite | Self::Redeem)
     }
 
     fn check(self, request: &Request<'_>, revision: u64) -> Result<(), ApiError> {
@@ -144,7 +145,6 @@ macro_rules! routes {
                         return Ok(Response {
                             status: ctx.status.unwrap_or(kind.status()),
                             generation: Some(ctx.revision),
-                            is_config: <$output as Payload>::MEDIA_TYPE == "text/plain",
                             body: output.encode()?,
                         });
                     } )+
@@ -222,11 +222,27 @@ routes! {
         /// Resume traffic on the user's network.
         Suspension resume_user(user; EmptyObject) -> ChangeReceipt, errors(404, 409, 422);
     }
+    ["users", {user}, "device-pairs"] {
+        /// List the user's desired device pairs.
+        Read list_device_pairs(user) -> DevicePairs<'_>, errors(404);
+    }
+    ["users", {user}, "device-pairs", {first}, {second}] {
+        /// Enable a pair of externally keyed devices in this user's network.
+        Replace enable_device_pair(user, first, second; EmptyObject) -> ChangeReceipt, errors(404, 409, 422);
+        /// Revoke the device pair in either ID order.
+        Delete remove_device_pair(user, first, second) -> ChangeReceipt, errors(404, 409, 422);
+    }
     ["users", {user}, "devices"] {
         /// List the user's device IDs, addresses and metadata.
         Read list_devices(user) -> Devices<'_>, errors(404);
-        /// Provision a device in the user's network.
+        /// Register a device in the user's network using its public WireGuard key.
+        /// Fetch profile-parameters for the new device ID to build its profile locally.
         Create create_device(user; AddDevice) -> ChangeReceipt, errors(404, 409, 422);
+    }
+    ["users", {user}, "device-invitations"] {
+        /// Issue a single-use token to register one device for this user.
+        /// Issuing the token does not create a device. Transfer it privately to its intended owner.
+        Create issue_device_invitation(user; super::device_invitation::Options) -> CredentialPayload<super::device_invitation::Issued>, errors(404, 409, 422);
     }
     ["users", {user}, "devices", {device}] {
         /// Get the device ID, addresses and metadata.
@@ -234,13 +250,9 @@ routes! {
         /// Remove this device from the user's network.
         Delete delete_device(user, device) -> ChangeReceipt, errors(404, 409, 422);
     }
-    ["users", {user}, "devices", {device}, "config"] {
-        /// Export a WireGuard profile containing the device's private key.
-        Read device_config(user, device) -> WireGuardProfile, errors(404, 409, 422);
-    }
-    ["users", {user}, "devices", {device}, "config", {network}] {
-        /// Export the device's private WireGuard profile for the specified network.
-        Read network_device_config(user, device, network) -> WireGuardProfile, errors(404, 409, 422);
+    ["users", {user}, "devices", {device}, "profile-parameters"] {
+        /// Get the public WireGuard profile parameters for one registered device at the current revision.
+        Read device_profile_parameters(user, device) -> ProfileParameters, errors(404, 409, 422);
     }
     ["egresses"] {
         /// List external WireGuard profiles saved on main.
@@ -289,11 +301,11 @@ routes! {
     ["node-invitations"] {
         /// Issue a temporary node enrollment invitation.
         /// The child consumes the invitation over WireGuard. Issuing it leaves the configuration revision unchanged.
-        Invite issue_invitation(; InvitationOptions) -> IssuedInvitation;
+        Invite issue_invitation(; InvitationOptions) -> CredentialPayload<IssuedInvitation>;
     }
     ["token", "rotate"] {
         /// Replace the administrator bearer token and return the new token once.
-        Rotate rotate_token() -> RotatedToken;
+        Rotate rotate_token() -> CredentialPayload<RotatedToken>;
     }
 }
 
@@ -304,15 +316,11 @@ impl<'a> Context<'a> {
     fn get_config(&self) -> Result<PublicConfig<'a>, ApiError> {
         Ok(PublicConfig(self.state.document()))
     }
-    fn device_config(&self, user: &str, device: &str) -> Result<WireGuardProfile, ApiError> {
-        super::provision::export(self.state, user, device, None).map(WireGuardProfile)
-    }
-    fn network_device_config(
+    fn device_profile_parameters(
         &self,
         user: &str,
         device: &str,
-        network: &str,
-    ) -> Result<WireGuardProfile, ApiError> {
-        super::provision::export(self.state, user, device, Some(network)).map(WireGuardProfile)
+    ) -> Result<ProfileParameters, ApiError> {
+        super::provision::profile_parameters(self.state.document(), user, device)
     }
 }

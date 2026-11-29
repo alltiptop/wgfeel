@@ -47,6 +47,7 @@ pub struct BroadcastTraffic {
 pub enum MeshTraffic {
     Broadcast(BroadcastTraffic),
     Device(Traffic),
+    Pair(Traffic),
     External(ExternalTraffic),
 }
 
@@ -123,6 +124,7 @@ impl Relay {
     fn kind(&self) -> u8 {
         match &self.traffic {
             Some(MeshTraffic::Broadcast(_)) => 7,
+            Some(MeshTraffic::Pair(_)) => 8,
             Some(MeshTraffic::External(t)) => {
                 if t.direction == Direction::ToEgress {
                     5
@@ -508,7 +510,7 @@ impl Mesh {
                 vec![]
             }
             3 => self.advertisement(from, body, packet[8], now),
-            4..=7 => self.relay(from, kind, body, now),
+            4..=8 => self.relay(from, kind, body, now),
             _ => vec![],
         }
     }
@@ -598,6 +600,16 @@ impl Mesh {
                     );
             }
             MeshTraffic::Device(t) => t,
+            MeshTraffic::Pair(t) => {
+                if !self
+                    .projection
+                    .config()
+                    .pair_permitted(&t.source, &t.destination)
+                {
+                    return false;
+                }
+                t
+            }
             MeshTraffic::External(t) => {
                 let (home, owner) = match t.direction {
                     Direction::ToEgress => (relay.origin, relay.target),
@@ -860,7 +872,7 @@ fn relay_packet(generation: u64, relay: &Relay, fragment: usize, chunk: &[u8]) -
             text(&mut body, t.source.device().as_str());
             text(&mut body, t.witness.device().as_str());
         }
-        Some(MeshTraffic::Device(t)) => {
+        Some(MeshTraffic::Device(t) | MeshTraffic::Pair(t)) => {
             text(&mut body, t.source.device().as_str());
             text(&mut body, t.destination.device().as_str());
         }
@@ -914,10 +926,17 @@ fn read_relay(kind: u8, body: &[u8]) -> Option<(Relay, usize, &[u8])> {
             witness: Endpoint::new(network.clone(), DeviceId::new(destination).ok()?),
         })),
         4 if source.is_empty() && destination.is_empty() => None,
-        4 => Some(MeshTraffic::Device(Traffic {
-            source: Endpoint::new(network.clone(), DeviceId::new(source).ok()?),
-            destination: Endpoint::new(network.clone(), DeviceId::new(destination).ok()?),
-        })),
+        4 | 8 => {
+            let traffic = Traffic {
+                source: Endpoint::new(network.clone(), DeviceId::new(source).ok()?),
+                destination: Endpoint::new(network.clone(), DeviceId::new(destination).ok()?),
+            };
+            Some(if kind == 8 {
+                MeshTraffic::Pair(traffic)
+            } else {
+                MeshTraffic::Device(traffic)
+            })
+        }
         5 | 6 => {
             let (&family, bytes) = rest.split_first()?;
             let (&len, bytes) = bytes.split_first()?;

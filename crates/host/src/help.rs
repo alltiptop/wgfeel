@@ -42,7 +42,9 @@ impl CommandHelp {
 }
 
 const CONNECTION_DESCRIPTION: &str = "Administrative commands connect to the installed main Unix socket automatically. A downloaded binary defaults to /opt/wgfeel; an installed binary uses its own installation base. Alternatively, pass either --profile or both --socket and --credential-file. Connection options may appear anywhere after user, device, egress, node or config. File ownership and permission checks still apply.";
-const GROUPS: &[&str] = &["node", "user", "device", "egress", "config", "api", "token"];
+const GROUPS: &[&str] = &[
+    "node", "user", "device", "client", "egress", "config", "api", "token",
+];
 
 fn group_help(group: &str, commands: &[CommandHelp]) -> String {
     let mut out = format!("Usage: wgfeel {group} COMMAND\n\n");

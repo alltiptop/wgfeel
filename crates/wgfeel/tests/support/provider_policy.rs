@@ -23,7 +23,7 @@ fn add_user(manager: &Fixture, name: &str, laptop: &str) -> String {
             &manager.state(),
             "POST",
             &format!("/api/v1/users/{id}/devices"),
-            json!({"name": device, "gateway": gateway, "addresses": [address]}),
+            json!({"name":device, "gateway":gateway, "addresses":[address], "public_key":new_device_key(manager, id, device)}),
         );
     }
     id.to_owned()
@@ -132,7 +132,7 @@ fn shared_child_egress_enforces_each_users_routes_and_revocation() {
         ("carol", "laptop"),
     ]
     .map(|(user, device)| {
-        let profile = exported(&manager, user, device);
+        let profile = native_profile(&manager, user, device);
         let expected: &[&str] = match user {
             "alice" => &["10.203.0.0/16", DEFAULT],
             "bob" => &["10.203.0.0/16", PREFIX],
@@ -226,9 +226,12 @@ fn shared_child_egress_enforces_each_users_routes_and_revocation() {
     // more traffic that could recreate it.
     let [alice, _, bob, _, _, _] = &mut clients;
     provider.reply_to_observed(bob, INSIDE, 32, 49);
-    assert_allowed_ips(&exported(&manager, "alice", "phone"), &["10.203.0.0/16"]);
     assert_allowed_ips(
-        &exported(&manager, "bob", "phone"),
+        &native_profile(&manager, "alice", "phone"),
+        &["10.203.0.0/16"],
+    );
+    assert_allowed_ips(
+        &native_profile(&manager, "bob", "phone"),
         &["10.203.0.0/16", PREFIX],
     );
     // Keep the old client sessions, addresses and UDP ports across the change.

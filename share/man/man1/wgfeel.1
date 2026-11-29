@@ -273,6 +273,186 @@ Examples:
 .nf
 \&wgfeel join \-\-invitation\-stdin
 .fi
+.SS client keygen
+.nf
+\&wgfeel client keygen \-\-out FILE
+.fi
+.PP
+\&Generate a local WireGuard key. Save the private key and print only its public key.
+.TP
+.B \&\-\-out FILE
+\&Create a new owner\-only file. Existing files are preserved.
+.PP
+Examples:
+.nf
+\&wgfeel client keygen \-\-out device.key > device.pub
+.fi
+.SS client profile build
+.nf
+\&wgfeel client profile build \-\-parameters FILE \-\-private\-key\-file FILE \-\-out FILE
+.fi
+.PP
+\&Build the ordinary entry tunnel profile locally. The registered public key must match the private key.
+.TP
+.B \&\-\-parameters FILE
+\&Public profile parameters exported for this device by its administrator.
+.TP
+.B \&\-\-private\-key\-file FILE
+\&Read this device's WireGuard private key from an owned 0400 or 0600 file.
+.TP
+.B \&\-\-out FILE
+\&Create a new owner\-only file. Existing files are preserved.
+.PP
+Examples:
+.nf
+\&wgfeel client profile build \-\-parameters laptop.params \e
+\&  \-\-private\-key\-file device.key \-\-out laptop.conf
+.fi
+.SS client peer export
+.nf
+\&wgfeel client peer export \-\-parameters FILE \-\-private\-key\-file FILE [\-\-ipv4 IP] [\-\-ipv6 IP] \-\-out FILE
+.fi
+.PP
+\&Create the public pair record from a separate inner key and print its verification fingerprint. Supply at least one protected address.
+.TP
+.B \&\-\-parameters FILE
+\&Public profile parameters exported for this device by its administrator.
+.TP
+.B \&\-\-private\-key\-file FILE
+\&Read this device's WireGuard private key from an owned 0400 or 0600 file.
+.TP
+.B \&\-\-ipv4 IP
+\&Protected private IPv4 host address outside wgfeel's ordinary subnet.
+.TP
+.B \&\-\-ipv6 IP
+\&Protected unique\-local IPv6 host address outside wgfeel's ordinary subnet.
+.TP
+.B \&\-\-out FILE
+\&Create a new owner\-only file. Existing files are preserved.
+.PP
+Examples:
+.nf
+\&wgfeel client peer export \-\-parameters laptop.params \e
+\&  \-\-private\-key\-file inner.key \-\-ipv4 172.30.55.2 \-\-out laptop.public
+.fi
+.SS client peer confirm
+.nf
+\&wgfeel client peer confirm \-\-local FILE \-\-from\-file FILE [\-\-fingerprint VALUE] [\-\-out FILE]
+.fi
+.PP
+\&Confirm the remote device's identity for this local identity. Compare the fingerprint on the other device through an independent channel. Defaults to NETWORK.DEVICE.trusted in the current directory.
+.TP
+.B \&\-\-local FILE
+\&Local public pair record from client peer export.
+.TP
+.B \&\-\-from\-file FILE
+\&Public record exported by the other device.
+.TP
+.B \&\-\-fingerprint VALUE
+\&Independently verified SHA\-256 fingerprint in base64. Without it, prompt at a terminal.
+.TP
+.B \&\-\-out FILE
+\&Create a new owner\-only file. Existing files are preserved.
+.PP
+Examples:
+.nf
+\&wgfeel client peer confirm \-\-local laptop.public \e
+\&  \-\-from\-file phone.public \-\-out phone.trusted
+.fi
+.SS client peer profile
+.nf
+\&wgfeel client peer profile \-\-local FILE \-\-peer FILE \-\-private\-key\-file FILE \-\-listen IP:PORT \-\-native\-peer IP:PORT \-\-out INTERFACE.conf
+.fi
+.PP
+\&Create the inner native Linux wg\-quick profile. It sends only the confirmed peer's host routes through the loopback bridge and installs the pair's nftables guard at activation.
+.TP
+.B \&\-\-local FILE
+\&Local public pair record from client peer export.
+.TP
+.B \&\-\-peer FILE
+\&Peer record independently confirmed on this device.
+.TP
+.B \&\-\-private\-key\-file FILE
+\&Read this device's WireGuard private key from an owned 0400 or 0600 file.
+.TP
+.B \&\-\-listen IP:PORT
+\&Loopback address on which the client bridge receives inner WireGuard datagrams.
+.TP
+.B \&\-\-native\-peer IP:PORT
+\&Loopback address and listen port of the local native WireGuard peer.
+.TP
+.B \&\-\-out FILE
+\&Create a new owner\-only file. Existing files are preserved.
+.PP
+Examples:
+.nf
+\&wgfeel client peer profile \-\-local laptop.public \e
+\&  \-\-peer phone.trusted \-\-private\-key\-file inner.key \e
+\&  \-\-listen 127.0.0.1:51910 \-\-native\-peer 127.0.0.1:51911 \e
+\&  \-\-out pair0.conf
+.fi
+.SS client peer guard
+.nf
+\&wgfeel client peer guard \-\-local FILE \-\-peer FILE \-\-interface NAME \-\-listen IP:PORT \-\-native\-peer IP:PORT \-\-out FILE
+.fi
+.PP
+\&Generate the pair's nftables rules for the Linux boot firewall. They block plaintext fallback and direct access to the native WireGuard socket after disconnect.
+.TP
+.B \&\-\-local FILE
+\&Local public pair record from client peer export.
+.TP
+.B \&\-\-peer FILE
+\&Peer record independently confirmed on this device.
+.TP
+.B \&\-\-interface NAME
+\&Native interface name, matching the generated .conf filename.
+.TP
+.B \&\-\-listen IP:PORT
+\&Loopback address on which the client bridge receives inner WireGuard datagrams.
+.TP
+.B \&\-\-native\-peer IP:PORT
+\&Loopback address and listen port of the local native WireGuard peer.
+.TP
+.B \&\-\-out FILE
+\&Create a new owner\-only file. Existing files are preserved.
+.PP
+Examples:
+.nf
+\&wgfeel client peer guard \-\-local laptop.public \-\-peer phone.trusted \e
+\&  \-\-interface pair0 \-\-listen 127.0.0.1:51910 \e
+\&  \-\-native\-peer 127.0.0.1:51911 \-\-out pair0.nft
+.fi
+.SS client bridge
+.nf
+\&wgfeel client bridge \-\-local FILE \-\-peer FILE \-\-parameters FILE \-\-private\-key\-file FILE \-\-listen IP:PORT \-\-native\-peer IP:PORT
+.fi
+.PP
+\&Run the device\-side Rust transport in the foreground using the outer registered device key. Forward inner WireGuard datagrams to the paired device. Removing or replacing the confirmed record stops this process.
+.TP
+.B \&\-\-local FILE
+\&Local public pair record from client peer export.
+.TP
+.B \&\-\-peer FILE
+\&Peer record independently confirmed on this device.
+.TP
+.B \&\-\-parameters FILE
+\&Public profile parameters exported for this device by its administrator.
+.TP
+.B \&\-\-private\-key\-file FILE
+\&Read this device's WireGuard private key from an owned 0400 or 0600 file.
+.TP
+.B \&\-\-listen IP:PORT
+\&Loopback address on which the client bridge receives inner WireGuard datagrams.
+.TP
+.B \&\-\-native\-peer IP:PORT
+\&Loopback address and listen port of the local native WireGuard peer.
+.PP
+Examples:
+.nf
+\&wgfeel client bridge \-\-local laptop.public \-\-peer phone.trusted \e
+\&  \-\-parameters laptop.params \-\-private\-key\-file device.key \e
+\&  \-\-listen 127.0.0.1:51910 \-\-native\-peer 127.0.0.1:51911
+.fi
 .SS user
 .nf
 \&wgfeel user
@@ -314,7 +494,7 @@ Examples:
 \&wgfeel user add [NAME] [\-\-broadcast on|off]
 .fi
 .PP
-\&Create a user and its isolated network, ask for the first device name, then open the user's menu. IDs, addresses and keys are generated automatically. Names must be nonempty, at most 128 bytes, with no control characters or surrounding whitespace.
+\&Create a user with an empty device list and an isolated network. Print the assigned user ID. Use device add to register the first device or any additional device. Names must be nonempty, at most 128 bytes, with no control characters or surrounding whitespace.
 .TP
 .B \&NAME
 \&Friendly user name; quote names containing spaces.
@@ -386,10 +566,19 @@ Examples:
 .fi
 .SS device add
 .nf
-\&wgfeel device add [\-\-user ID] [\-\-name NAME] [\-\-broadcast on|off|inherit]
+\&wgfeel device add [\-\-user ID] [\-\-name NAME] [\-\-public\-key\-file FILE | \-\-get\-token [\-\-out TOKEN_FILE]] [\-\-broadcast on|off|inherit]
 .fi
 .PP
-\&Create a device in the selected user's network, then open its details. Ask for any omitted user or device name. Import the generated WireGuard configuration into the device's native client.
+\&Register a device using its WireGuard public key. Select the owner, accept or edit the suggested device name, and paste the key. With \-\-get\-token, select the owner to issue a single\-use enrollment token, valid for 15 minutes while main is running.
+.TP
+.B \&\-\-out TOKEN_FILE
+\&With \-\-get\-token, save the token to a new owner\-only file. Defaults to printing it.
+.TP
+.B \&\-\-get\-token
+\&Issue an invitation for one registration under the selected user.
+.TP
+.B \&\-\-public\-key\-file FILE
+\&Read a WireGuard public key from this file for direct registration.
 .TP
 .B \&\-\-user ID
 \&Owner's user ID; otherwise choose interactively.
@@ -398,18 +587,19 @@ Examples:
 \&Override the user default. Defaults to inherit.
 .TP
 .B \&\-\-name NAME
-\&Friendly device name; otherwise enter it interactively.
+\&Device name. For direct registration the prompt suggests deviceN. For invitations this optionally fixes the name in advance.
 .PP
 Examples:
 .nf
 \&wgfeel device add
+\&wgfeel device add \-\-get\-token \-\-user USER_ID
 .fi
 .SS device show
 .nf
 \&wgfeel device show [ID]
 .fi
 .PP
-\&Open device details, including its WireGuard client configuration. Omit ID to select the owner and device interactively. The client configuration contains a private key; handle the displayed output as a secret.
+\&Show device details and save the public parameters for a registered device. Build the WireGuard profile on the device with wgfeel client profile build. Omit ID to select interactively.
 .TP
 .B \&ID
 \&Existing device ID; optional.
@@ -417,6 +607,68 @@ Examples:
 Examples:
 .nf
 \&wgfeel device show
+.fi
+.SS device parameters
+.nf
+\&wgfeel device parameters DEVICE_ID \-\-out FILE
+.fi
+.PP
+\&Export the public parameters for building an ordinary native profile on its device.
+.TP
+.B \&\-\-out FILE
+\&Create a new file for the public configuration parameters.
+.PP
+Examples:
+.nf
+\&wgfeel device parameters DEVICE_ID \-\-out laptop.params
+.fi
+.SS device pair list
+.nf
+\&wgfeel device pair list \-\-user ID
+.fi
+.PP
+\&List authorized pairs of devices in this user's network.
+.TP
+.B \&\-\-user ID
+\&Owner of the devices.
+.PP
+Examples:
+.nf
+\&wgfeel device pair list \-\-user USER_ID
+.fi
+.SS device pair add
+.nf
+\&wgfeel device pair add FIRST SECOND \-\-user ID
+.fi
+.PP
+\&Authorize the pair's protected transport. Both devices must be registered, with mutually allowed traffic and compatible nodes.
+.TP
+.B \&\-\-user ID
+\&Owner of both devices.
+.TP
+.B \&\-\-devices
+\&Optional marker before the two device IDs.
+.PP
+Examples:
+.nf
+\&wgfeel device pair add PHONE_ID LAPTOP_ID \-\-user USER_ID
+.fi
+.SS device pair remove
+.nf
+\&wgfeel device pair remove FIRST SECOND \-\-user ID
+.fi
+.PP
+\&Revoke the pair's protected transport and report its revision. Confirmation defaults to no.
+.TP
+.B \&\-\-user ID
+\&Owner of both devices.
+.TP
+.B \&\-\-devices
+\&Optional marker before the two device IDs.
+.PP
+Examples:
+.nf
+\&wgfeel device pair remove PHONE_ID LAPTOP_ID \-\-user USER_ID
 .fi
 .SS device delete
 .nf
@@ -671,7 +923,7 @@ Examples:
 \&wgfeel user egress set [USER_ID] [EGRESS_ID] [OPTIONS]
 .fi
 .PP
-\&Create or replace one assignment. Supply route intent; DNS defaults to none. An unassigned profile can be attached first using \-\-node. Re\-export device profiles after changing the assignment.
+\&Create or replace one assignment. Supply route intent. DNS defaults to none. An unassigned profile can be attached first using \-\-node. Export fresh public parameters and rebuild the profile on each affected device.
 .TP
 .B \&\-\-node NODE_ID
 \&Place the profile on this eligible entry node.
@@ -700,7 +952,7 @@ Examples:
 \&wgfeel user egress remove [USER_ID] [EGRESS_ID]
 .fi
 .PP
-\&Remove one assignment after confirmation at a terminal. Re\-export the affected device profiles.
+\&Remove one assignment after confirmation at a terminal. Export fresh public parameters and rebuild the profile on each affected device.
 .PP
 Examples:
 .nf

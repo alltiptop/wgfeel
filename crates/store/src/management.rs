@@ -1,6 +1,8 @@
 use crate::{
     AdminVerifier, CommitStage, DiskSecret, GatewayDelivery, LocalTenants, ManagementSecrets,
-    StoreError, secrets::WriteSecrets, snapshot::LockedDirectory,
+    StoreError,
+    secrets::{ReadSecrets, WriteSecrets},
+    snapshot::LockedDirectory,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -9,6 +11,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
+    sync::Mutex,
 };
 use wgfeel_core::{
     AdminCredential, DevicePublicKey, GatewayAssignment, GatewayPrivateKey, MAX_GATEWAYS,
@@ -16,6 +19,7 @@ use wgfeel_core::{
 };
 use zeroize::Zeroizing;
 
+const MANAGEMENT_STORAGE_VERSION: u64 = 8;
 const MAX_MANAGEMENT_STATE_BYTES: usize = MAX_MANAGEMENT_BYTES + 4096;
 const MAX_PRIVATE_STATE_BYTES: usize = MAX_MANAGEMENT_BYTES * 2;
 
@@ -115,9 +119,16 @@ pub struct StoredManagement {
     retired: Vec<GatewayAssignment>,
     secrets: ManagementSecrets,
     managed: bool,
+    legacy_server_device_keys: BTreeSet<[u8; 32]>,
 }
 
 impl StoredManagement {
+    /// Was this device identity under server custody in a legacy snapshot?
+    pub fn was_server_device_key(&self, key: &DevicePublicKey) -> bool {
+        self.legacy_server_device_keys
+            .contains(&key.x25519_coordinate())
+    }
+
     pub fn rest_api(&self) -> Option<&RestApi> {
         self.rest_api.as_ref()
     }
@@ -170,6 +181,9 @@ impl StoredManagement {
 #[derive(Debug)]
 pub struct ManagementStore {
     directory: LockedDirectory,
+    // A legacy load publishes a sanitized snapshot; serialize simultaneous
+    // loads on this handle in addition to the process-wide directory lock.
+    load_lock: Mutex<()>,
 }
 
 #[derive(Deserialize)]
@@ -187,16 +201,18 @@ struct ReadManagement<'a> {
     rest_api: Option<RestApi>,
     #[serde(default, deserialize_with = "read_retired")]
     retired_gateways: Option<Vec<GatewayAssignment>>,
-    #[serde(default, deserialize_with = "read_secrets")]
-    secrets: Option<ManagementSecrets>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    secrets: Option<ReadSecrets<'a>>,
+    #[serde(default, deserialize_with = "present")]
+    legacy_server_device_keys: Option<Vec<[u8; 32]>>,
 }
 fn read_rest_api<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RestApi>, D::Error> {
     RestApi::deserialize(de).map(Some)
 }
-fn read_secrets<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     de: D,
-) -> Result<Option<ManagementSecrets>, D::Error> {
-    ManagementSecrets::deserialize(de).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 fn read_retired<'de, D: serde::Deserializer<'de>>(
     de: D,
@@ -221,7 +237,8 @@ fn read_api<'de, D: serde::Deserializer<'de>>(
 // Secrets are encoded only at this private durable boundary.
 #[derive(Serialize)]
 struct WriteManagement<'a> {
-    management_storage_version: u32,
+    management_storage_version: u64,
+    legacy_server_device_keys: &'a BTreeSet<[u8; 32]>,
     document: &'a RawValue,
     service_private_key: &'a [u8; 32],
     gateway_private_key: &'a [u8; 32],
@@ -277,6 +294,7 @@ impl ManagementStore {
             Some(rest),
             &state.retired,
             state.managed.then_some(&state.secrets),
+            &state.legacy_server_device_keys,
             checkpoint,
         )
     }
@@ -387,6 +405,7 @@ impl ManagementStore {
             state.rest_api.as_ref(),
             &state.retired,
             state.managed.then_some(&state.secrets),
+            &state.legacy_server_device_keys,
             |_| Ok(()),
         )
     }
@@ -409,35 +428,71 @@ impl ManagementStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             directory: LockedDirectory::acquire(path, false)?,
+            load_lock: Mutex::new(()),
         })
     }
     pub fn initialize(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             directory: LockedDirectory::acquire(path, true)?,
+            load_lock: Mutex::new(()),
         })
     }
+    /// The first load of a version 6 or 7 snapshot atomically discards its
+    /// device scalars before returning the same desired-state generation.
     pub fn load(&self) -> Result<Option<StoredManagement>, StoreError> {
+        let _guard = self
+            .load_lock
+            .lock()
+            .map_err(|_| StoreError::InvalidState)?;
         let Some(bytes) = self.directory.read(MAX_PRIVATE_STATE_BYTES)? else {
             return Ok(None);
         };
-        let state = Self::decode(&bytes)?;
+        let (state, legacy) = Self::decode(&bytes)?;
+        drop(bytes);
         // Management can distribute or build on this generation only after its
         // durability is known, including a reopened or uncertain publication.
         self.directory.confirm_if_needed()?;
+        if legacy {
+            self.write(
+                &state.document,
+                &state.keys,
+                &state.admin_verifier,
+                state.api.as_ref(),
+                state.rest_api.as_ref(),
+                &state.retired,
+                state.managed.then_some(&state.secrets),
+                &state.legacy_server_device_keys,
+                |_| Ok(()),
+            )?;
+        }
         Ok(Some(state))
     }
 
-    fn decode(bytes: &[u8]) -> Result<StoredManagement, StoreError> {
+    fn decode(bytes: &[u8]) -> Result<(StoredManagement, bool), StoreError> {
         let stored: ReadManagement<'_> =
             serde_json::from_slice(bytes).map_err(|_| StoreError::InvalidState)?;
-        if !matches!(stored.management_storage_version, 6 | 7) {
-            return Err(StoreError::InvalidState);
-        }
+        let legacy = match stored.management_storage_version {
+            6 | 7 => true,
+            MANAGEMENT_STORAGE_VERSION => false,
+            _ => return Err(StoreError::InvalidState),
+        };
+        let mut legacy_server_device_keys = match (legacy, stored.legacy_server_device_keys) {
+            (true, None) => BTreeSet::new(),
+            (false, Some(keys)) if keys.len() <= 2 * wgfeel_core::MAX_DEVICES => {
+                let mut history = BTreeSet::new();
+                for key in keys {
+                    if !wgfeel_core::canonical_public_key(&key) || !history.insert(key) {
+                        return Err(StoreError::InvalidState);
+                    }
+                }
+                history
+            }
+            _ => return Err(StoreError::InvalidState),
+        };
         let managed = stored.secrets.is_some();
         if !managed && bytes.len() > MAX_MANAGEMENT_STATE_BYTES {
             return Err(StoreError::InvalidState);
         }
-        let secrets = stored.secrets.unwrap_or_default();
         let api = stored
             .api
             .map(|api| {
@@ -486,17 +541,28 @@ impl ManagementStore {
         }
         validate_egress_node_keys(&document, &keys, api.as_ref(), &retired)
             .map_err(|_| StoreError::InvalidState)?;
+        let secrets = stored
+            .secrets
+            .map(|secrets| {
+                secrets.into_management(&document, legacy, &mut legacy_server_device_keys)
+            })
+            .transpose()?
+            .unwrap_or_default();
         secrets.validate(&document)?;
-        Ok(StoredManagement {
-            document,
-            keys,
-            admin_verifier: stored.admin_verifier,
-            api,
-            rest_api: stored.rest_api,
-            retired,
-            secrets,
-            managed,
-        })
+        Ok((
+            StoredManagement {
+                document,
+                keys,
+                admin_verifier: stored.admin_verifier,
+                api,
+                rest_api: stored.rest_api,
+                retired,
+                secrets,
+                managed,
+                legacy_server_device_keys,
+            },
+            legacy,
+        ))
     }
 
     pub fn rotate_admin_credential(
@@ -520,6 +586,7 @@ impl ManagementStore {
             state.rest_api.as_ref(),
             &state.retired,
             state.managed.then_some(&state.secrets),
+            &state.legacy_server_device_keys,
             checkpoint,
         )
     }
@@ -678,23 +745,24 @@ impl ManagementStore {
         }
         validate_egress_node_keys(document, key, api, &retired)?;
         for node in &retired {
+            let reserved = node
+                .transport_public_keys()
+                .map(DevicePublicKey::x25519_coordinate);
+            let collides = |key: &DevicePublicKey| reserved.contains(&key.x25519_coordinate());
             if document.routing().assignments().iter().any(|current| {
                 current.recipient() == node.recipient()
-                    || current
-                        .transport_public_keys()
-                        .iter()
-                        .any(|key| node.transport_public_keys().contains(key))
+                    || current.transport_public_keys().into_iter().any(collides)
                     || current
                         .tenants()
                         .iter()
-                        .any(|tenant| node.transport_public_keys().contains(&tenant.public_key()))
+                        .any(|tenant| collides(tenant.public_key()))
             }) || document
                 .routing()
                 .config()
                 .networks()
                 .iter()
                 .flat_map(|network| network.devices())
-                .any(|device| node.transport_public_keys().contains(&device.public_key()))
+                .any(|device| collides(device.public_key()))
             {
                 return Err(StoreError::WithdrawalPending);
             }
@@ -703,7 +771,18 @@ impl ManagementStore {
             return Err(StoreError::InvalidState);
         }
         self.write(
-            document, key, credential, api, rest_api, &retired, secrets, checkpoint,
+            document,
+            key,
+            credential,
+            api,
+            rest_api,
+            &retired,
+            secrets,
+            previous
+                .as_ref()
+                .map(|state| &state.legacy_server_device_keys)
+                .unwrap_or(&BTreeSet::new()),
+            checkpoint,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -716,6 +795,7 @@ impl ManagementStore {
         rest_api: Option<&RestApi>,
         retired: &[GatewayAssignment],
         secrets: Option<&ManagementSecrets>,
+        legacy_server_device_keys: &BTreeSet<[u8; 32]>,
         checkpoint: impl FnMut(CommitStage) -> io::Result<()>,
     ) -> Result<(), StoreError> {
         check_deliveries(document, retired, secrets)?;
@@ -724,7 +804,8 @@ impl ManagementStore {
             RawValue::from_string(document.to_json().map_err(StoreError::InvalidConfig)?)
                 .map_err(|_| StoreError::InvalidState)?;
         let envelope = WriteManagement {
-            management_storage_version: 7,
+            management_storage_version: MANAGEMENT_STORAGE_VERSION,
+            legacy_server_device_keys,
             document: &document,
             service_private_key: key.service().expose_bytes(),
             gateway_private_key: key.gateway().expose_bytes(),

@@ -19,7 +19,6 @@ pub struct Response {
     pub status: u16,
     pub generation: Option<u64>,
     pub body: Vec<u8>,
-    pub is_config: bool,
 }
 impl Drop for Response {
     fn drop(&mut self) {
@@ -41,9 +40,36 @@ impl Response {
             body: serde_json::json!(ErrorBody { error: code })
                 .to_string()
                 .into_bytes(),
-            is_config: false,
         }
     }
+}
+
+/// Serialize a credential into one allocation. Growing a Vec after writing a
+/// secret could leave its old allocation unwiped.
+pub fn encode_secret_json(value: &impl serde::Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    struct Length(usize);
+    impl std::io::Write for Length {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut size = Length(0);
+    serde_json::to_writer(&mut size, value)?;
+    let mut bytes = Zeroizing::new(vec![0; size.0]);
+    let mut dst = bytes.as_mut_slice();
+    serde_json::to_writer(&mut dst, value)?;
+    let used = size.0 - dst.len();
+    bytes.truncate(used);
+    Ok(bytes)
 }
 
 /// Canonical WireGuard Base64. This helper never echoes or retains rejected input.

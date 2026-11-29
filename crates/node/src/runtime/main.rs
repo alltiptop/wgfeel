@@ -206,6 +206,7 @@ impl MainForwarder {
                 .map_err(|_| "cannot apply main forwarding policy")?;
             self.forwarding.mesh = mesh;
             self.forwarding.egress.configure(&self.active.gateway);
+            self.forwarding.clear_ingress();
             self.outgoing.clear();
             self.forwarding.dns.reset();
             return Ok(());
@@ -349,6 +350,7 @@ impl MainForwarder {
                             self.active.remaining = 0;
                             self.forwarding.mesh = mesh;
                             self.forwarding.egress.configure(&self.active.gateway);
+                            self.forwarding.clear_ingress();
                             self.outgoing.clear();
                             self.forwarding.dns.reset();
                             self.timers = timers(&self.active.gateway, true);

@@ -14,6 +14,7 @@ use wgfeel_core::{
 };
 
 mod broadcast;
+pub mod client_transport;
 pub mod dispatch;
 mod forwarding;
 mod framing;

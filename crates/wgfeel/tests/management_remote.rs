@@ -121,7 +121,10 @@ impl Fixture {
         (child, ready["listen"].as_str().unwrap().parse().unwrap())
     }
     fn join_child(&self, id: &str, endpoint: std::net::SocketAddr) {
-        let invitation = enrollment::invitation(self);
+        self.join_child_mode(id, endpoint, None)
+    }
+    fn join_child_mode(&self, id: &str, endpoint: std::net::SocketAddr, mode: Option<&str>) {
+        let invitation = enrollment::invitation_mode(self, mode);
         let result = spawn(vec![
             "join".into(),
             invitation.encode().unwrap().as_str().into(),
@@ -249,11 +252,19 @@ fn remote_commands_share_durable_authority_across_restart_and_require_bearer() {
     fixture.join_child("gateway1", endpoint);
     assert!(
         fixture
-            .remote(&["user", "add", "Alice"], "Alice’s phone\n0\n", true)
+            .remote(&["user", "add", "Alice"], "", true)
             .contains("User added: Alice")
     );
     let users = api::json(&fixture.state(), "GET", "/api/v1/users", Value::Null);
     let user = users["users"][0]["id"].as_str().unwrap();
+    assert_eq!(users["users"][0]["devices"], serde_json::json!([]));
+    api::json(
+        &fixture.state(),
+        "POST",
+        &format!("/api/v1/users/{user}/devices"),
+        serde_json::json!({"name":"Alice’s phone", "public_key":STANDARD.encode(wgfeel_test_support::fixture_public(&[54;32]).as_bytes())}),
+    );
+    let users = api::json(&fixture.state(), "GET", "/api/v1/users", Value::Null);
     let device = users["users"][0]["devices"][0]["id"].as_str().unwrap();
     assert_eq!(
         fixture.remote(&["_complete", "2", "--", "user", "show", user], "", true),
@@ -299,7 +310,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert_eq!(output.stdout, format!("{device}\n").as_bytes());
     let before = fixture.remote(&["device", "show", device], "", true);
     assert!(before.contains("Alice’s phone:"));
-    assert!(before.contains("[Interface]"));
+    assert!(before.contains(&format!("wgfeel device parameters {device}")));
+    assert!(!before.contains("PrivateKey"));
     stop(child);
     let child = fixture.start(4);
     assert_eq!(

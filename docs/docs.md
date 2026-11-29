@@ -40,17 +40,28 @@ Administrative commands connect to the installed main Unix socket automatically.
 | [init](#wgfeel-init) | Initialize protected state for the selected control capability |
 | [serve](#wgfeel-serve) | Run main or child in the foreground |
 | [join](#wgfeel-join) | Enroll the local child using a one-time invitation over service WireGuard on the shared UDP port |
+| [client keygen](#wgfeel-client-keygen) | Generate a local WireGuard key |
+| [client profile build](#wgfeel-client-profile-build) | Build the ordinary entry tunnel profile locally |
+| [client peer export](#wgfeel-client-peer-export) | Create the public pair record from a separate inner key and print its verification fingerprint |
+| [client peer confirm](#wgfeel-client-peer-confirm) | Confirm the remote device's identity for this local identity |
+| [client peer profile](#wgfeel-client-peer-profile) | Create the inner native Linux wg-quick profile |
+| [client peer guard](#wgfeel-client-peer-guard) | Generate the pair's nftables rules for the Linux boot firewall |
+| [client bridge](#wgfeel-client-bridge) | Run the device-side Rust transport in the foreground using the outer registered device key |
 | [user](#wgfeel-user) | Open the interactive administration menus |
 | [user list](#wgfeel-user-list) | List users with their IDs, names, device counts and suspension status, then allow interactive selection |
 | [user show](#wgfeel-user-show) | Open a user's details and device menu |
-| [user add](#wgfeel-user-add) | Create a user and its isolated network, ask for the first device name, then open the user's menu |
+| [user add](#wgfeel-user-add) | Create a user with an empty device list and an isolated network |
 | [user broadcast show](#wgfeel-user-broadcast-show) | Show the user's default directed broadcast policy |
 | [user broadcast set](#wgfeel-user-broadcast-set) | Set the default directed broadcast policy for this user's devices |
 | [device broadcast show](#wgfeel-device-broadcast-show) | Show the device override and its effective directed broadcast policy |
 | [device broadcast set](#wgfeel-device-broadcast-set) | Set the device's send and receive policy |
 | [user remove](#wgfeel-user-remove) | Display the selected user and ask for confirmation before deleting the user and its devices |
-| [device add](#wgfeel-device-add) | Create a device in the selected user's network, then open its details |
-| [device show](#wgfeel-device-show) | Open device details, including its WireGuard client configuration |
+| [device add](#wgfeel-device-add) | Register a device using its WireGuard public key |
+| [device show](#wgfeel-device-show) | Show device details and save the public parameters for a registered device |
+| [device parameters](#wgfeel-device-parameters) | Export the public parameters for building an ordinary native profile on its device |
+| [device pair list](#wgfeel-device-pair-list) | List authorized pairs of devices in this user's network |
+| [device pair add](#wgfeel-device-pair-add) | Authorize the pair's protected transport |
+| [device pair remove](#wgfeel-device-pair-remove) | Revoke the pair's protected transport and report its revision |
 | [device delete](#wgfeel-device-delete) | Display the device and ask for confirmation before deleting it |
 | [node list](#wgfeel-node-list) | List nodes registered on main and their public enrollment information |
 | [node show](#wgfeel-node-show) | Show public details of the selected registered node |
@@ -313,6 +324,180 @@ Example:
 wgfeel join --invitation-stdin
 ```
 
+<a id="wgfeel-client-keygen"></a>
+
+### wgfeel client keygen
+
+```text
+wgfeel client keygen --out FILE
+```
+
+Generate a local WireGuard key. Save the private key and print only its public key.
+
+| Argument / option | Description |
+| --- | --- |
+| `--out FILE` | Create a new owner-only file. Existing files are preserved. |
+
+Example:
+
+```sh
+wgfeel client keygen --out device.key > device.pub
+```
+
+<a id="wgfeel-client-profile-build"></a>
+
+### wgfeel client profile build
+
+```text
+wgfeel client profile build --parameters FILE --private-key-file FILE --out FILE
+```
+
+Build the ordinary entry tunnel profile locally. The registered public key must match the private key.
+
+| Argument / option | Description |
+| --- | --- |
+| `--parameters FILE` | Public profile parameters exported for this device by its administrator. |
+| `--private-key-file FILE` | Read this device's WireGuard private key from an owned 0400 or 0600 file. |
+| `--out FILE` | Create a new owner-only file. Existing files are preserved. |
+
+Example:
+
+```sh
+wgfeel client profile build --parameters laptop.params \
+  --private-key-file device.key --out laptop.conf
+```
+
+<a id="wgfeel-client-peer-export"></a>
+
+### wgfeel client peer export
+
+```text
+wgfeel client peer export --parameters FILE --private-key-file FILE [--ipv4 IP] [--ipv6 IP] --out FILE
+```
+
+Create the public pair record from a separate inner key and print its verification fingerprint. Supply at least one protected address.
+
+| Argument / option | Description |
+| --- | --- |
+| `--parameters FILE` | Public profile parameters exported for this device by its administrator. |
+| `--private-key-file FILE` | Read this device's WireGuard private key from an owned 0400 or 0600 file. |
+| `--ipv4 IP` | Protected private IPv4 host address outside wgfeel's ordinary subnet. |
+| `--ipv6 IP` | Protected unique-local IPv6 host address outside wgfeel's ordinary subnet. |
+| `--out FILE` | Create a new owner-only file. Existing files are preserved. |
+
+Example:
+
+```sh
+wgfeel client peer export --parameters laptop.params \
+  --private-key-file inner.key --ipv4 172.30.55.2 --out laptop.public
+```
+
+<a id="wgfeel-client-peer-confirm"></a>
+
+### wgfeel client peer confirm
+
+```text
+wgfeel client peer confirm --local FILE --from-file FILE [--fingerprint VALUE] [--out FILE]
+```
+
+Confirm the remote device's identity for this local identity. Compare the fingerprint on the other device through an independent channel. Defaults to NETWORK.DEVICE.trusted in the current directory.
+
+| Argument / option | Description |
+| --- | --- |
+| `--local FILE` | Local public pair record from client peer export. |
+| `--from-file FILE` | Public record exported by the other device. |
+| `--fingerprint VALUE` | Independently verified SHA-256 fingerprint in base64. Without it, prompt at a terminal. |
+| `--out FILE` | Create a new owner-only file. Existing files are preserved. |
+
+Example:
+
+```sh
+wgfeel client peer confirm --local laptop.public \
+  --from-file phone.public --out phone.trusted
+```
+
+<a id="wgfeel-client-peer-profile"></a>
+
+### wgfeel client peer profile
+
+```text
+wgfeel client peer profile --local FILE --peer FILE --private-key-file FILE --listen IP:PORT --native-peer IP:PORT --out INTERFACE.conf
+```
+
+Create the inner native Linux wg-quick profile. It sends only the confirmed peer's host routes through the loopback bridge and installs the pair's nftables guard at activation.
+
+| Argument / option | Description |
+| --- | --- |
+| `--local FILE` | Local public pair record from client peer export. |
+| `--peer FILE` | Peer record independently confirmed on this device. |
+| `--private-key-file FILE` | Read this device's WireGuard private key from an owned 0400 or 0600 file. |
+| `--listen IP:PORT` | Loopback address on which the client bridge receives inner WireGuard datagrams. |
+| `--native-peer IP:PORT` | Loopback address and listen port of the local native WireGuard peer. |
+| `--out FILE` | Create a new owner-only file. Existing files are preserved. |
+
+Example:
+
+```sh
+wgfeel client peer profile --local laptop.public \
+  --peer phone.trusted --private-key-file inner.key \
+  --listen 127.0.0.1:51910 --native-peer 127.0.0.1:51911 \
+  --out pair0.conf
+```
+
+<a id="wgfeel-client-peer-guard"></a>
+
+### wgfeel client peer guard
+
+```text
+wgfeel client peer guard --local FILE --peer FILE --interface NAME --listen IP:PORT --native-peer IP:PORT --out FILE
+```
+
+Generate the pair's nftables rules for the Linux boot firewall. They block plaintext fallback and direct access to the native WireGuard socket after disconnect.
+
+| Argument / option | Description |
+| --- | --- |
+| `--local FILE` | Local public pair record from client peer export. |
+| `--peer FILE` | Peer record independently confirmed on this device. |
+| `--interface NAME` | Native interface name, matching the generated .conf filename. |
+| `--listen IP:PORT` | Loopback address on which the client bridge receives inner WireGuard datagrams. |
+| `--native-peer IP:PORT` | Loopback address and listen port of the local native WireGuard peer. |
+| `--out FILE` | Create a new owner-only file. Existing files are preserved. |
+
+Example:
+
+```sh
+wgfeel client peer guard --local laptop.public --peer phone.trusted \
+  --interface pair0 --listen 127.0.0.1:51910 \
+  --native-peer 127.0.0.1:51911 --out pair0.nft
+```
+
+<a id="wgfeel-client-bridge"></a>
+
+### wgfeel client bridge
+
+```text
+wgfeel client bridge --local FILE --peer FILE --parameters FILE --private-key-file FILE --listen IP:PORT --native-peer IP:PORT
+```
+
+Run the device-side Rust transport in the foreground using the outer registered device key. Forward inner WireGuard datagrams to the paired device. Removing or replacing the confirmed record stops this process.
+
+| Argument / option | Description |
+| --- | --- |
+| `--local FILE` | Local public pair record from client peer export. |
+| `--peer FILE` | Peer record independently confirmed on this device. |
+| `--parameters FILE` | Public profile parameters exported for this device by its administrator. |
+| `--private-key-file FILE` | Read this device's WireGuard private key from an owned 0400 or 0600 file. |
+| `--listen IP:PORT` | Loopback address on which the client bridge receives inner WireGuard datagrams. |
+| `--native-peer IP:PORT` | Loopback address and listen port of the local native WireGuard peer. |
+
+Example:
+
+```sh
+wgfeel client bridge --local laptop.public --peer phone.trusted \
+  --parameters laptop.params --private-key-file device.key \
+  --listen 127.0.0.1:51910 --native-peer 127.0.0.1:51911
+```
+
 <a id="wgfeel-user"></a>
 
 ### wgfeel user
@@ -379,7 +564,7 @@ wgfeel user show
 wgfeel user add [NAME] [--broadcast on|off]
 ```
 
-Create a user and its isolated network, ask for the first device name, then open the user's menu. IDs, addresses and keys are generated automatically. Names must be nonempty, at most 128 bytes, with no control characters or surrounding whitespace.
+Create a user with an empty device list and an isolated network. Print the assigned user ID. Use device add to register the first device or any additional device. Names must be nonempty, at most 128 bytes, with no control characters or surrounding whitespace.
 
 Accepts the [connection options](#connection-options).
 
@@ -493,23 +678,27 @@ wgfeel user remove
 ### wgfeel device add
 
 ```text
-wgfeel device add [--user ID] [--name NAME] [--broadcast on|off|inherit]
+wgfeel device add [--user ID] [--name NAME] [--public-key-file FILE | --get-token [--out TOKEN_FILE]] [--broadcast on|off|inherit]
 ```
 
-Create a device in the selected user's network, then open its details. Ask for any omitted user or device name. Import the generated WireGuard configuration into the device's native client.
+Register a device using its WireGuard public key. Select the owner, accept or edit the suggested device name, and paste the key. With --get-token, select the owner to issue a single-use enrollment token, valid for 15 minutes while main is running.
 
 Accepts the [connection options](#connection-options).
 
 | Argument / option | Description |
 | --- | --- |
+| `--out TOKEN_FILE` | With --get-token, save the token to a new owner-only file. Defaults to printing it. |
+| `--get-token` | Issue an invitation for one registration under the selected user. |
+| `--public-key-file FILE` | Read a WireGuard public key from this file for direct registration. |
 | `--user ID` | Owner's user ID; otherwise choose interactively. |
 | `--broadcast on\|off\|inherit` | Override the user default. Defaults to inherit. |
-| `--name NAME` | Friendly device name; otherwise enter it interactively. |
+| `--name NAME` | Device name. For direct registration the prompt suggests deviceN. For invitations this optionally fixes the name in advance. |
 
 Example:
 
 ```sh
 wgfeel device add
+wgfeel device add --get-token --user USER_ID
 ```
 
 <a id="wgfeel-device-show"></a>
@@ -520,7 +709,7 @@ wgfeel device add
 wgfeel device show [ID]
 ```
 
-Open device details, including its WireGuard client configuration. Omit ID to select the owner and device interactively. The client configuration contains a private key; handle the displayed output as a secret.
+Show device details and save the public parameters for a registered device. Build the WireGuard profile on the device with wgfeel client profile build. Omit ID to select interactively.
 
 Accepts the [connection options](#connection-options).
 
@@ -532,6 +721,96 @@ Example:
 
 ```sh
 wgfeel device show
+```
+
+<a id="wgfeel-device-parameters"></a>
+
+### wgfeel device parameters
+
+```text
+wgfeel device parameters DEVICE_ID --out FILE
+```
+
+Export the public parameters for building an ordinary native profile on its device.
+
+Accepts the [connection options](#connection-options).
+
+| Argument / option | Description |
+| --- | --- |
+| `--out FILE` | Create a new file for the public configuration parameters. |
+
+Example:
+
+```sh
+wgfeel device parameters DEVICE_ID --out laptop.params
+```
+
+<a id="wgfeel-device-pair-list"></a>
+
+### wgfeel device pair list
+
+```text
+wgfeel device pair list --user ID
+```
+
+List authorized pairs of devices in this user's network.
+
+Accepts the [connection options](#connection-options).
+
+| Argument / option | Description |
+| --- | --- |
+| `--user ID` | Owner of the devices. |
+
+Example:
+
+```sh
+wgfeel device pair list --user USER_ID
+```
+
+<a id="wgfeel-device-pair-add"></a>
+
+### wgfeel device pair add
+
+```text
+wgfeel device pair add FIRST SECOND --user ID
+```
+
+Authorize the pair's protected transport. Both devices must be registered, with mutually allowed traffic and compatible nodes.
+
+Accepts the [connection options](#connection-options).
+
+| Argument / option | Description |
+| --- | --- |
+| `--user ID` | Owner of both devices. |
+| `--devices` | Optional marker before the two device IDs. |
+
+Example:
+
+```sh
+wgfeel device pair add PHONE_ID LAPTOP_ID --user USER_ID
+```
+
+<a id="wgfeel-device-pair-remove"></a>
+
+### wgfeel device pair remove
+
+```text
+wgfeel device pair remove FIRST SECOND --user ID
+```
+
+Revoke the pair's protected transport and report its revision. Confirmation defaults to no.
+
+Accepts the [connection options](#connection-options).
+
+| Argument / option | Description |
+| --- | --- |
+| `--user ID` | Owner of both devices. |
+| `--devices` | Optional marker before the two device IDs. |
+
+Example:
+
+```sh
+wgfeel device pair remove PHONE_ID LAPTOP_ID --user USER_ID
 ```
 
 <a id="wgfeel-device-delete"></a>
@@ -885,7 +1164,7 @@ wgfeel user egress list alice
 wgfeel user egress set [USER_ID] [EGRESS_ID] [OPTIONS]
 ```
 
-Create or replace one assignment. Supply route intent; DNS defaults to none. An unassigned profile can be attached first using --node. Re-export device profiles after changing the assignment.
+Create or replace one assignment. Supply route intent. DNS defaults to none. An unassigned profile can be attached first using --node. Export fresh public parameters and rebuild the profile on each affected device.
 
 Accepts the [connection options](#connection-options).
 
@@ -912,7 +1191,7 @@ wgfeel user egress set alice eg_office --routes 10.40.0.0/16
 wgfeel user egress remove [USER_ID] [EGRESS_ID]
 ```
 
-Remove one assignment after confirmation at a terminal. Re-export the affected device profiles.
+Remove one assignment after confirmation at a terminal. Export fresh public parameters and rebuild the profile on each affected device.
 
 Accepts the [connection options](#connection-options).
 

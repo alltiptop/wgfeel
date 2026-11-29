@@ -97,24 +97,24 @@ impl Invitation {
             temporary_private_key: &'a str,
         }
         let key = Zeroizing::new(STANDARD.encode(self.temporary_private_key.expose_bytes()));
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(&Wire {
-                version: 2,
-                id: &self.id,
-                management: &self.management,
-                management_public_key: &self.management_public_key,
-                endpoints: &self.endpoints,
-                mesh_port: self.mesh_port,
-                expires_at: self.expires_at,
-                temporary_private_key: &key,
-            })
-            .map_err(|_| "cannot encode invitation")?,
-        );
-        let mut uri = Zeroizing::new(String::from(PREFIX));
+        let bytes = crate::encode_secret_json(&Wire {
+            version: 2,
+            id: &self.id,
+            management: &self.management,
+            management_public_key: &self.management_public_key,
+            endpoints: &self.endpoints,
+            mesh_port: self.mesh_port,
+            expires_at: self.expires_at,
+            temporary_private_key: &key,
+        })
+        .map_err(|_| "cannot encode invitation")?;
+        let len = base64::encoded_len(bytes.len(), false)
+            .and_then(|len| len.checked_add(PREFIX.len()))
+            .filter(|len| *len <= MAX_INVITATION_URI)
+            .ok_or("invitation too large")?;
+        let mut uri = Zeroizing::new(String::with_capacity(len));
+        uri.push_str(PREFIX);
         URL_SAFE_NO_PAD.encode_string(&bytes, &mut uri);
-        if uri.len() > MAX_INVITATION_URI {
-            return Err("invitation too large");
-        }
         Ok(uri)
     }
     pub fn decode(uri: &str) -> Result<Self, &'static str> {
@@ -181,7 +181,7 @@ impl EnrollmentClaim {
     ) -> Result<Self, &'static str> {
         validate_node_hostname(&hostname).map_err(|_| "invalid node hostname")?;
         validate_node_endpoints(&endpoints).map_err(|_| "invalid node endpoints")?;
-        if public_key == gateway_public_key {
+        if public_key.x25519_coordinate() == gateway_public_key.x25519_coordinate() {
             return Err("node keys must be distinct");
         }
         if endpoints.is_empty() {

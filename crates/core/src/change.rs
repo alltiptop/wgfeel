@@ -23,6 +23,12 @@ pub enum ManagementChange {
         device: DeviceId,
         broadcast: Option<bool>,
     },
+    SetDevicePair {
+        client: ClientId,
+        first: DeviceId,
+        second: DeviceId,
+        enabled: bool,
+    },
     SetClientSuspended {
         client: ClientId,
         suspended: bool,
@@ -146,6 +152,7 @@ impl ManagementDocument {
             change,
             ManagementChange::SetClientBroadcast { .. }
                 | ManagementChange::SetDeviceBroadcast { .. }
+                | ManagementChange::SetDevicePair { .. }
         ) {
             generation?;
         }
@@ -340,6 +347,61 @@ impl ManagementDocument {
                 }
                 *registration = registration.clone().with_broadcast(*broadcast);
                 *network = network.with_devices(devices)?;
+            }
+            ManagementChange::SetDevicePair {
+                client,
+                first,
+                second,
+                enabled,
+            } => {
+                let owner = &clients[client_index(&clients, client)?];
+                let network = networks
+                    .iter_mut()
+                    .find(|n| n.id() == owner.network())
+                    .ok_or(ManagementChangeError::NetworkNotOwned)?;
+                let mut pair = [first.clone(), second.clone()];
+                pair.sort();
+                if first == second {
+                    return Err(DomainError::InvalidPolicyReference.into());
+                }
+                let mut pairs = network.device_pairs().to_vec();
+                let present = pairs.binary_search(&pair);
+                if *enabled {
+                    let config = self.routing().config();
+                    let endpoints = pair
+                        .each_ref()
+                        .map(|id| crate::Endpoint::new(owner.network().clone(), id.clone()));
+                    for endpoint in &endpoints {
+                        let (_, device) = config
+                            .registration(endpoint)
+                            .ok_or(ManagementChangeError::UnknownDevice)?;
+                        if !self.routing().assignments().iter().any(|node| {
+                            device.gateway() == Some(node.recipient())
+                                && node.traffic().accepts_devices()
+                                && node.endpoint().is_some()
+                                && node
+                                    .tenants()
+                                    .iter()
+                                    .any(|t| t.network() == owner.network())
+                        }) {
+                            return Err(ManagementChangeError::DeviceUnassigned);
+                        }
+                    }
+                    if config.decision(&endpoints[0], &endpoints[1]) != crate::Action::Allow
+                        || config.decision(&endpoints[1], &endpoints[0]) != crate::Action::Allow
+                    {
+                        return Err(DomainError::InvalidPolicyReference.into());
+                    }
+                    if present.is_ok() {
+                        return Ok(None);
+                    }
+                    pairs.push(pair);
+                } else if let Ok(index) = present {
+                    pairs.remove(index);
+                } else {
+                    return Ok(None);
+                }
+                *network = network.clone().with_device_pairs(pairs)?;
             }
             ManagementChange::SetClientSuspended { client, suspended } => {
                 let owner = &clients[client_index(&clients, client)?];

@@ -1,8 +1,11 @@
 use super::{Options, Response, USAGE, valid_id};
 use serde::Deserialize;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
+mod devices;
 mod egress;
+mod pairs;
 
 type Api<'a> = dyn Fn(&str, &str, Option<u64>, &[u8]) -> Result<Response> + 'a;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -31,6 +34,7 @@ struct Device {
     addresses: Vec<std::net::IpAddr>,
     registration: Option<Broadcast>,
 }
+
 #[derive(Clone, Deserialize)]
 struct Metadata {
     name: Option<String>,
@@ -120,9 +124,18 @@ pub(super) fn confirm(
     Ok(yes)
 }
 fn choice(input: &mut dyn BufRead, out: &mut dyn Write, count: usize) -> Result<Option<usize>> {
-    writeln!(out, "0. back / exit").map_err(|_| IO_ERROR)?;
+    menu_choice(input, out, count, "0. back / exit", "> ")
+}
+fn menu_choice(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    count: usize,
+    cancel: &str,
+    prompt: &str,
+) -> Result<Option<usize>> {
+    writeln!(out, "{cancel}").map_err(|_| IO_ERROR)?;
     loop {
-        let Some(value) = line(input, out, "> ")? else {
+        let Some(value) = line(input, out, prompt)? else {
             return Ok(None);
         };
         if value.is_empty() || value == "0" {
@@ -170,6 +183,11 @@ impl Ui<'_> {
             }
             let error: Error = serde_json::from_slice(&response.body)
                 .map_err(|_| "invalid Management response")?;
+            if error.error == "device_pair_capability_pending" {
+                return Err(
+                    "waiting for nodes to acknowledge device pair support; check wgfeel config distribution",
+                );
+            }
             writeln!(self.out, "Management: {}", clean(&error.error)).map_err(|_| IO_ERROR)?;
             return Err("Management rejected request");
         }
@@ -201,6 +219,7 @@ impl Ui<'_> {
             writeln!(self.out, "No users.").map_err(|_| IO_ERROR)?;
             return Ok(None);
         }
+        writeln!(self.out, "Select user").map_err(|_| IO_ERROR)?;
         for (i, user) in users.iter().enumerate() {
             writeln!(
                 self.out,
@@ -213,7 +232,14 @@ impl Ui<'_> {
             )
             .map_err(|_| IO_ERROR)?;
         }
-        Ok(choice(self.input, self.out, users.len())?.map(|i| (users[i].clone(), revision)))
+        Ok(menu_choice(
+            self.input,
+            self.out,
+            users.len(),
+            "0. cancel",
+            "Select user [0]: ",
+        )?
+        .map(|i| (users[i].clone(), revision)))
     }
     fn select_device(&mut self, user: &User) -> Result<Option<Device>> {
         writeln!(self.out, "{}: {}\ndevices", clean(&user.name), user.id).map_err(|_| IO_ERROR)?;
@@ -236,12 +262,15 @@ impl Ui<'_> {
     fn find_device(&mut self, id: Option<&str>) -> Result<Option<(User, Device, u64)>> {
         if let Some(id) = id {
             let (users, revision) = self.users()?;
-            for user in users {
-                if let Some(device) = user.devices.iter().find(|device| device.id == id).cloned() {
-                    return Ok(Some((user, device, revision)));
-                }
+            let mut matches = users.into_iter().filter_map(|user| {
+                let device = user.devices.iter().find(|device| device.id == id)?.clone();
+                Some((user, device, revision))
+            });
+            let selected = matches.next().ok_or("device not found")?;
+            if matches.next().is_some() {
+                return Err("device ID belongs to multiple users; select it from the user menu");
             }
-            return Err("device not found");
+            return Ok(Some(selected));
         }
         let Some((user, revision)) = self.select_user(None)? else {
             return Ok(None);
@@ -250,32 +279,76 @@ impl Ui<'_> {
             .select_device(&user)?
             .map(|device| (user, device, revision)))
     }
-    fn create_device(
+    fn parameters_hint(&mut self, device_id: &str) -> Result<()> {
+        writeln!(self.out, "Save the public profile parameters with\nwgfeel device parameters {device_id} --out device.params").map_err(|_| IO_ERROR)
+    }
+    fn save_parameters(&mut self, user_id: &str, device_id: &str, path: &Path) -> Result<()> {
+        valid_id(user_id)?;
+        valid_id(device_id)?;
+        let response = self.request(
+            "GET",
+            &format!("/api/v1/users/{user_id}/devices/{device_id}/profile-parameters"),
+            None,
+            b"",
+        )?;
+        let parameters = wgfeel_management::ProfileParameters::from_json(&response.body)?;
+        if parameters.user_id().as_str() != user_id
+            || parameters.device_id().as_str() != device_id
+            || response.generation != Some(parameters.revision())
+        {
+            return Err("Management returned parameters for a different device or revision");
+        }
+        crate::client_files::write_new(path, &response.body)?;
+        writeln!(self.out, "Profile parameters saved.").map_err(|_| IO_ERROR)
+    }
+    fn invite_device(
         &mut self,
         user_id: &str,
-        device_name: &str,
+        name: Option<&str>,
         revision: u64,
         broadcast: Option<bool>,
-    ) -> Result<String> {
-        let body =
-            serde_json::to_vec(&serde_json::json!({"name":device_name, "broadcast":broadcast}))
-                .map_err(|_| "cannot encode request")?;
+        out: Option<crate::client_files::NewOutput>,
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&serde_json::json!({"name": name, "broadcast": broadcast}))
+            .map_err(|_| "cannot encode request")?;
         let response = self.request(
             "POST",
-            &format!("/api/v1/users/{user_id}/devices"),
+            &format!("/api/v1/users/{user_id}/device-invitations"),
             Some(revision),
             &body,
         )?;
-        let created: Created =
-            serde_json::from_slice(&response.body).map_err(|_| "invalid creation response")?;
-        writeln!(
-            self.out,
-            "Device added: {} ({})",
-            clean(device_name),
-            created.id
-        )
-        .map_err(|_| IO_ERROR)?;
-        Ok(created.id)
+        #[derive(Deserialize)]
+        struct Invitation<'a> {
+            token: &'a str,
+            expires_in_seconds: u64,
+        }
+        let invitation: Invitation = serde_json::from_slice(&response.body)
+            .map_err(|_| "invalid device invitation response")?;
+        if !wgfeel_management::is_device_invitation_format(invitation.token)
+            || invitation.expires_in_seconds == 0
+        {
+            return Err("invalid device invitation response");
+        }
+        if let Some(output) = out {
+            output.publish(invitation.token.as_bytes())?;
+            writeln!(
+                self.out,
+                "Device invitation saved (valid for {} seconds).",
+                invitation.expires_in_seconds
+            )
+            .map_err(|_| IO_ERROR)
+        } else {
+            if self.terminal {
+                writeln!(
+                    self.out,
+                    "One-time token for {} (valid for {} seconds):",
+                    clean(name.unwrap_or(user_id)),
+                    invitation.expires_in_seconds
+                )
+                .map_err(|_| IO_ERROR)?;
+            }
+            writeln!(self.out, "{}", invitation.token).map_err(|_| IO_ERROR)
+        }
     }
     fn add_user(&mut self, supplied: Option<String>, broadcast: bool) -> Result<()> {
         let username = match supplied {
@@ -284,9 +357,6 @@ impl Ui<'_> {
                 Some(value) => value,
                 None => return Ok(()),
             },
-        };
-        let Some(device_name) = name(self.input, self.out, "New device name: ")? else {
-            return Ok(());
         };
         let (_, revision) = self.users()?;
         let body = serde_json::to_vec(&serde_json::json!({"name":username, "broadcast":broadcast}))
@@ -302,18 +372,7 @@ impl Ui<'_> {
             created.id
         )
         .map_err(|_| IO_ERROR)?;
-        let first_device = response
-            .generation
-            .ok_or("Management omitted revision")
-            .and_then(|revision| self.create_device(&created.id, &device_name, revision, None));
-        if let Err(error) = first_device {
-            writeln!(self.out,
-                "Check the devices with `wgfeel user show {0}`. If the device is missing, run `wgfeel device add --user {0}`.",
-                created.id
-            ).map_err(|_| IO_ERROR)?;
-            return Err(error);
-        }
-        self.user_menu(&created.id)
+        Ok(())
     }
     fn remove_user(&mut self, user: User, revision: u64) -> Result<bool> {
         if !confirm(
@@ -407,58 +466,59 @@ impl Ui<'_> {
         };
         writeln!(self.out, "Broadcast: {status}").map_err(|_| IO_ERROR)?;
         if change.is_some() {
-            writeln!(self.out, "Nodes apply this with the new configuration. Existing /16 profiles need no re-export.").map_err(|_| IO_ERROR)?;
+            writeln!(self.out, "Nodes apply this with the new configuration. Existing /16 profiles already cover the broadcast address.").map_err(|_| IO_ERROR)?;
         }
         Ok(())
     }
-    fn device_menu(&mut self, id: &str) -> Result<()> {
+    fn device_menu(&mut self, user_id: &str, id: &str) -> Result<()> {
         loop {
-            let Some((user, device, revision)) = self.find_device(Some(id))? else {
-                return Ok(());
-            };
+            let (user, revision) = self.select_user(Some(user_id))?.ok_or("user not found")?;
+            let device = user
+                .devices
+                .iter()
+                .find(|device| device.id == id)
+                .ok_or("device not found")?;
             writeln!(
                 self.out,
-                "\n{}: {}\n{}: {}\nBroadcast: {}\n1. delete\n2. broadcast\n\nconfig:",
+                "\n{}: {}\n{}: {}\nAddresses: {}\nBroadcast: {}\n1. delete\n2. broadcast",
                 clean(&user.name),
                 user.id,
                 clean(device.name()),
                 device.id,
+                device.addresses_display(),
                 device
                     .registration
                     .as_ref()
                     .map_or_else(|| "unassigned".into(), Broadcast::display)
             )
             .map_err(|_| IO_ERROR)?;
-            // The response owns and zeroizes the exported private key; do not deserialize/copy it.
-            let response = (self.api)(
-                "GET",
-                &format!("/api/v1/users/{}/devices/{}/config", user.id, device.id),
-                None,
-                b"",
-            )?;
-            if response.status == 200 && response.is_config {
-                self.out.write_all(&response.body).map_err(|_| IO_ERROR)?;
+            let choices = if device.registration.is_some() {
+                writeln!(self.out, "3. save profile parameters").map_err(|_| IO_ERROR)?;
+                self.parameters_hint(&device.id)?;
+                3
             } else {
-                writeln!(
-                    self.out,
-                    "Configuration unavailable (HTTP {}).",
-                    response.status
-                )
-                .map_err(|_| IO_ERROR)?;
-            }
-            match choice(self.input, self.out, 2)? {
+                2
+            };
+            match choice(self.input, self.out, choices)? {
+                Some(2) => {
+                    if let Some(path) = line(self.input, self.out, "New parameters file: ")?
+                        && !path.is_empty()
+                    {
+                        self.save_parameters(&user.id, &device.id, Path::new(&path))?;
+                    }
+                }
                 Some(1) => {
                     writeln!(self.out, "1. inherit\n2. on\n3. off").map_err(|_| IO_ERROR)?;
                     if let Some(i) = choice(self.input, self.out, 3)? {
                         self.broadcast(
                             &user,
-                            Some(&device),
+                            Some(device),
                             Some((revision, [None, Some(true), Some(false)][i])),
                         )?;
                     }
                 }
                 Some(0) => {
-                    if self.remove_device(&user, &device, revision)? {
+                    if self.remove_device(&user, device, revision)? {
                         return Ok(());
                     }
                 }
@@ -490,14 +550,7 @@ impl Ui<'_> {
             }
             match choice(self.input, self.out, 6)? {
                 Some(5) => self.broadcast(&user, None, Some((revision, Some(!user.broadcast))))?,
-                Some(0) => {
-                    if let Some(device_name) = name(self.input, self.out, "Device name: ")? {
-                        let id = self.create_device(&user.id, &device_name, revision, None)?;
-                        self.device_menu(&id)?;
-                    } else {
-                        return Ok(());
-                    }
-                }
+                Some(0) => self.register_device(&user, revision, None, None, None)?,
                 Some(1) => {
                     if self.remove_user(user, revision)? {
                         return Ok(());
@@ -528,7 +581,7 @@ impl Ui<'_> {
                 Some(4) => self.user_egress_menu(&user.id)?,
                 Some(3) => {
                     if let Some(device) = self.select_device(&user)? {
-                        self.device_menu(&device.id)?;
+                        self.device_menu(&user.id, &device.id)?;
                     }
                 }
                 _ => return Ok(()),
@@ -585,6 +638,19 @@ pub(super) fn run(
         options.positional.remove(0)
     };
     // Validate the entire command before any read, prompt or mutation.
+    if kind == "device" && operation == "pair" {
+        return pairs::run(&mut ui, options);
+    }
+    if kind == "device" && operation == "parameters" {
+        let id = options.id()?;
+        let path = options
+            .take("--out")
+            .filter(|path| !path.is_empty())
+            .ok_or(USAGE)?;
+        options.finish()?;
+        let (user, _, _) = ui.find_device(Some(&id))?.ok_or("device not found")?;
+        return ui.save_parameters(&user.id, &id, Path::new(&path));
+    }
     if operation == "broadcast" {
         let (id, set) = match options.positional.as_slice() {
             [op] if op == "show" => (None, None),
@@ -609,6 +675,9 @@ pub(super) fn run(
         }
         return Ok(());
     }
+    if kind == "device" && operation == "add" {
+        return ui.device_add(options);
+    }
     let broadcast = if operation == "add" {
         options
             .take("--broadcast")
@@ -618,7 +687,6 @@ pub(super) fn run(
     } else {
         None
     };
-    let mut user = None;
     let mut supplied_name = None;
     let mut id = None;
     match (kind, operation.as_str()) {
@@ -631,15 +699,11 @@ pub(super) fn run(
             supplied_name = options.positional.pop();
         }
         ("user", "remove") => id = options.take("--id"),
-        ("device", "add") => {
-            user = options.take("--user");
-            supplied_name = options.take("--name");
-        }
         _ => return Err(USAGE),
     }
     options.finish()?;
-    for value in [&id, &user].into_iter().flatten() {
-        valid_id(value)?;
+    if let Some(id) = &id {
+        valid_id(id)?;
     }
     if supplied_name.as_ref().is_some_and(|n| {
         n.trim() != n || n.is_empty() || n.len() > 128 || n.chars().any(char::is_control)
@@ -667,24 +731,10 @@ pub(super) fn run(
                 if operation == "delete" {
                     ui.remove_device(&user, &device, revision)?;
                 } else {
-                    ui.device_menu(&device.id)?;
+                    ui.device_menu(&user.id, &device.id)?;
                 }
             }
             Ok(())
-        }
-        ("device", "add") => {
-            let Some((user, revision)) = ui.select_user(user.as_deref())? else {
-                return Ok(());
-            };
-            let device_name = match supplied_name {
-                Some(value) => value,
-                None => match name(ui.input, ui.out, "Device name: ")? {
-                    Some(value) => value,
-                    None => return Ok(()),
-                },
-            };
-            let id = ui.create_device(&user.id, &device_name, revision, broadcast)?;
-            ui.device_menu(&id)
         }
         _ => Err(USAGE),
     }
@@ -694,6 +744,131 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn invitation_output_rejects_invalid_paths_before_requests_and_preserves_a_racing_file() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let dir = std::env::temp_dir().join(format!("wgfeel-invite-out-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let existing = dir.join("existing");
+        fs::write(&existing, b"original").unwrap();
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink("missing", &dangling).unwrap();
+        let linked_dir = dir.join("linked");
+        std::os::unix::fs::symlink(&dir, &linked_dir).unwrap();
+        let issue = |path: &Path, api: &Api<'_>| {
+            run(
+                "device",
+                Options::parse(&[
+                    "add".into(),
+                    "--get-token".into(),
+                    "--user".into(),
+                    "alice".into(),
+                    "--out".into(),
+                    path.as_os_str().into(),
+                ])
+                .unwrap(),
+                api,
+                &mut std::io::empty(),
+                &mut Vec::new(),
+                false,
+            )
+        };
+        for path in [
+            existing.clone(),
+            dangling.clone(),
+            dir.clone(),
+            dir.join("missing/invite"),
+            dir.join("new/"),
+            linked_dir.join("invite"),
+        ] {
+            assert!(issue(&path, &|_, _, _, _| panic!("unexpected API call")).is_err());
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"original");
+        assert!(dangling.is_symlink());
+
+        let output = dir.join("token");
+        assert_eq!(
+            issue(&output, &|_, _, _, _| Err("unavailable")),
+            Err("unavailable")
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        let result = issue(&output, &|method, path, _, _| {
+            let body = match (method, path) {
+                ("GET", "/api/v1/users") => {
+                    br#"{"users":[{"id":"alice","name":"Alice","suspended":false,"broadcast":true,"devices":[]}]}"#.to_vec()
+                }
+                ("POST", "/api/v1/users/alice/device-invitations") => {
+                    assert!(!output.exists());
+                    fs::write(&output, b"concurrent writer").unwrap();
+                    serde_json::to_vec(&serde_json::json!({
+                        "token": format!("wgfd_{}", "A".repeat(43)), "expires_in_seconds": 300
+                    })).unwrap()
+                }
+                _ => panic!("unexpected API call"),
+            };
+            Ok(Response {
+                status: 200,
+                generation: Some(7),
+                body,
+            })
+        });
+        assert_eq!(result, Err("output file already exists"));
+        assert_eq!(fs::read(output).unwrap(), b"concurrent writer");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_device_id_requires_owner_selection_and_card_reads_only_user_details() {
+        let api = |method: &str, path: &str, _: Option<u64>, _: &[u8]| {
+            assert_eq!((method, path), ("GET", "/api/v1/users"));
+            Ok(Response {
+                status: 200,
+                generation: Some(7),
+                body: br#"{"users":[
+                    {"id":"alice","name":"Alice","broadcast":true,"suspended":false,
+                     "devices":[{"id":"phone","metadata":{"name":"Alice's phone"}}]},
+                    {"id":"bob","name":"Bob","broadcast":true,"suspended":false,
+                     "devices":[{"id":"phone","metadata":{"name":"Bob's phone"},"registration":{"effective_broadcast":true}}]}
+                ]}"#.to_vec(),
+            })
+        };
+        let result = run(
+            "device",
+            Options::parse(&[
+                "parameters".into(),
+                "phone".into(),
+                "--out".into(),
+                "phone.params".into(),
+            ])
+            .unwrap(),
+            &api,
+            &mut std::io::empty(),
+            &mut Vec::new(),
+            false,
+        );
+        assert_eq!(
+            result,
+            Err("device ID belongs to multiple users; select it from the user menu")
+        );
+        let mut screen = Vec::new();
+        run(
+            "device",
+            Options::parse(&["show".into()]).unwrap(),
+            &api,
+            &mut std::io::Cursor::new("2\n1\n0\n"),
+            &mut screen,
+            true,
+        )
+        .unwrap();
+        let screen = String::from_utf8(screen).unwrap();
+        assert!(
+            screen.contains("Bob's phone") && screen.contains("wgfeel device parameters phone")
+        );
+        assert!(!screen.contains("Alice's phone"));
+    }
     #[test]
     fn deletion_uses_displayed_revision_and_never_retries_a_conflict() {
         let calls = RefCell::new(Vec::new());
@@ -702,7 +877,7 @@ mod tests {
                 .borrow_mut()
                 .push((method.to_owned(), path.to_owned(), revision));
             Ok(if method == "GET" {
-                Response { status:200, generation:Some(7), is_config:false, body:br#"{"users":[{"id":"u1","name":"Alice","suspended":false,"broadcast":true,"devices":[{"id":"d1","metadata":{"name":"laptop"}}]}]}"#.to_vec() }
+                Response { status:200, generation:Some(7), body:br#"{"users":[{"id":"u1","name":"Alice","suspended":false,"broadcast":true,"devices":[{"id":"d1","metadata":{"name":"laptop"}}]}]}"#.to_vec() }
             } else {
                 Response::error(412, "revision_conflict")
             })
@@ -742,7 +917,6 @@ mod tests {
             Ok(Response {
                 status: 200,
                 generation: Some(7),
-                is_config: false,
                 body: br#"{"users":[{"id":"u1","name":"Alice","suspended":false,"broadcast":true,"devices":[{"id":"dev-1","metadata":{"name":"laptop"},"addresses":["10.203.0.2","fd77:77::2"]},{"id":"dev-2","metadata":{"name":"spare"},"addresses":[]}]}]}"#.to_vec(),
             })
         };

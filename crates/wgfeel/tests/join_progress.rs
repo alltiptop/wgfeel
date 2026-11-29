@@ -139,7 +139,6 @@ fn respond(stream: &mut UnixStream, status: u16, state: &str) {
             body: serde_json::json!({"operation":1,"management":"manager1","state":state})
                 .to_string()
                 .into_bytes(),
-            is_config: false,
         }))
         .unwrap();
 }
@@ -203,7 +202,7 @@ fn join_reports_the_failed_stage_without_disclosing_the_invitation() {
     let failure = Response {
         status: 200,
         generation: None,
-        is_config: false,
+
         body: serde_json::json!({"operation":1,"state":"failed","failure":"no_probe"})
             .to_string()
             .into_bytes(),

@@ -102,7 +102,7 @@ impl ManagementService {
                 .invitations
                 .claim(invitation, authenticated_key, claim, Instant::now())
                 .map_err(enrollment_error)?;
-            Ok(Response { status: if generation.is_some() { 200 } else { 202 }, generation, is_config: false,
+            Ok(Response { status: if generation.is_some() { 200 } else { 202 }, generation,
                 body: serde_json::to_vec(&serde_json::json!({"node_id":claim.node_id(),"registered":generation.is_some()}))
                     .map_err(|_| ApiError(500, "encoding_failed"))? })
         })();
@@ -160,7 +160,6 @@ impl ManagementService {
                     status: 200,
                     generation: Some(state.document().routing().generation()),
                     body: vec![],
-                    is_config: false,
                 });
             }
             validate_identity(&state, &claim)?;
@@ -223,7 +222,6 @@ impl ManagementService {
                 status: 200,
                 generation: Some(generation),
                 body: vec![],
-                is_config: false,
             })
         })();
         match result {
@@ -234,31 +232,34 @@ impl ManagementService {
 }
 
 fn validate_identity(state: &StoredManagement, claim: &EnrollmentClaim) -> Result<(), ApiError> {
-    let claimed = claim.public_keys();
+    let claimed = claim.public_keys().map(DevicePublicKey::x25519_coordinate);
+    let collides = |key: &DevicePublicKey| claimed.contains(&key.x25519_coordinate());
     if claim.node_id() == state.document().routing().management_id()
+        || claim
+            .public_keys()
+            .into_iter()
+            .any(|key| state.was_server_device_key(key))
+        || collides(&provision::derive(
+            state.node_keys().gateway().expose_bytes(),
+        )?)
         || state
             .api()
-            .is_some_and(|api| claimed.contains(&api.admin_public_key()))
+            .is_some_and(|api| collides(api.admin_public_key()))
         || state.document().routing().assignments().iter().any(|node| {
             if node.recipient() == claim.node_id() {
                 node.service_public_key() != claim.public_key()
                     || node.gateway_public_key() != claim.gateway_public_key()
             } else {
-                node.transport_public_keys()
-                    .iter()
-                    .any(|key| claimed.contains(key))
+                node.transport_public_keys().into_iter().any(collides)
                     || node
                         .tenants()
                         .iter()
-                        .any(|tenant| claimed.contains(&tenant.public_key()))
+                        .any(|tenant| collides(tenant.public_key()))
             }
         })
         || state.retired_gateways().iter().any(|node| {
             node.recipient() == claim.node_id()
-                || node
-                    .transport_public_keys()
-                    .iter()
-                    .any(|key| claimed.contains(key))
+                || node.transport_public_keys().into_iter().any(collides)
         })
         || state
             .document()
@@ -267,9 +268,13 @@ fn validate_identity(state: &StoredManagement, claim: &EnrollmentClaim) -> Resul
             .networks()
             .iter()
             .flat_map(|network| network.devices())
-            .any(|device| claimed.contains(&device.public_key()))
+            .any(|device| collides(device.public_key()))
     {
         return Err(ApiError(409, "node_identity_conflict"));
+    }
+    for key in claim.public_keys() {
+        super::operations::gateway_public_key(*key.as_bytes())
+            .map_err(|_| ApiError(400, "invalid_enrollment"))?;
     }
     Ok(())
 }
