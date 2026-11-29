@@ -21,7 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 use wgfeel_management::{ManagementService, Response, http, tcp};
-use zeroize::Zeroizing;
 
 const MAX_CONNECTIONS: usize = 16;
 const REQUEST_CAPACITY: usize = http::MAX_HEADER_BYTES + wgfeel_management::MAX_REQUEST_BODY;
@@ -169,13 +168,8 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketPath), &'static str> {
     Ok((listener, guard))
 }
 
-pub(super) struct Connection<S = UnixStream> {
-    stream: S,
-    input: Zeroizing<Vec<u8>>,
-    output: Option<Zeroizing<Vec<u8>>>,
-    sent: usize,
-    deadline: Instant,
-}
+pub(super) struct Connection<S = UnixStream>(http::Connection<S>);
+
 impl Connection {
     fn new(stream: UnixStream) -> io::Result<Self> {
         if rustix::net::sockopt::socket_peercred(&stream)?.uid != rustix::process::geteuid() {
@@ -193,72 +187,21 @@ impl Connection<std::net::TcpStream> {
 }
 impl<S: Read + Write> Connection<S> {
     fn framed(stream: S) -> Self {
-        Self {
+        Self(http::Connection::new(
             stream,
-            input: Zeroizing::new(Vec::with_capacity(REQUEST_CAPACITY)),
-            output: None,
-            sent: 0,
-            deadline: Instant::now() + DEADLINE,
-        }
+            REQUEST_CAPACITY,
+            Instant::now() + DEADLINE,
+        ))
     }
     pub(super) fn progress(
         &mut self,
-        mut dispatch: impl FnMut(wgfeel_protocol::Request<'_>) -> Response,
+        dispatch: impl FnMut(wgfeel_protocol::Request<'_>) -> Response,
     ) -> bool {
-        if Instant::now() >= self.deadline {
-            return false;
-        }
-        if self.output.is_none() {
-            let mut chunk = Zeroizing::new([0u8; 4096]);
-            match self.stream.read(chunk.as_mut_slice()) {
-                Ok(0) => return false,
-                Ok(count) => {
-                    if self.input.len() + count > REQUEST_CAPACITY {
-                        self.output = Some(http::encode_response(&Response::error(
-                            413,
-                            "body_too_large",
-                        )));
-                    } else {
-                        self.input.extend_from_slice(&chunk[..count]);
-                        match http::decode_request(&self.input) {
-                            Ok(Some(request)) => {
-                                self.output = Some(http::encode_response(&dispatch(request)))
-                            }
-                            Ok(None) => (),
-                            Err(error) => {
-                                self.output = Some(http::encode_response(&Response::error(
-                                    error.0,
-                                    "invalid_http",
-                                )))
-                            }
-                        }
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return false,
-            }
-        }
-        if let Some(output) = &self.output {
-            let end = (self.sent + 16_384).min(output.len());
-            match self.stream.write(&output[self.sent..end]) {
-                Ok(0) => return false,
-                Ok(count) => self.sent += count,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return false,
-            }
-            if self.sent == output.len() {
-                return false;
-            }
-        }
-        true
+        self.0.progress(
+            16_384,
+            |status, code| Some(Response::error(status, code)),
+            dispatch,
+        )
     }
 }
 

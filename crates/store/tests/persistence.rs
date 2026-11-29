@@ -1,39 +1,13 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::time::Duration;
 use wgfeel_core::{Config, NodeId, NodeKeys, Policy};
 use wgfeel_store::{CommitStage, Store, StoreError};
 use wgfeel_test_support::{ManagedChild, ProcessLimits, ProcessSpec};
 
-static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
-
-struct TestDirectory(PathBuf);
-
-impl TestDirectory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wgfeel-store-test-{}-{}",
-            std::process::id(),
-            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).expect("create unique fixture directory");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use wgfeel_test_support::TestDirectory;
 
 fn config(generation: u64) -> Config {
     Config::new(generation, vec![], Policy::new(vec![], vec![], vec![])).unwrap()
@@ -106,7 +80,7 @@ fn assert_unsafe_state(directory: &Path) {
 
 #[test]
 fn initialize_creates_only_private_leaf_and_open_does_not_create() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let missing = fixture.path().join("state");
     assert!(matches!(Store::open(&missing), Err(StoreError::Io(_))));
     assert!(!missing.exists());
@@ -125,7 +99,7 @@ fn initialize_creates_only_private_leaf_and_open_does_not_create() {
 
 #[test]
 fn commit_and_reopen_preserve_configuration_identity_and_private_mode() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let store = populated(fixture.path());
     let state = store.load().unwrap().unwrap();
     assert_eq!(state.config(), &config(1));
@@ -145,7 +119,7 @@ fn commit_and_reopen_preserve_configuration_identity_and_private_mode() {
 
 #[test]
 fn only_strictly_increasing_generations_can_replace_state() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let mut store = populated(fixture.path());
     assert!(matches!(
         publish(&mut store, &config(1), &node(), &key()),
@@ -166,7 +140,7 @@ fn only_strictly_increasing_generations_can_replace_state() {
 
 #[test]
 fn node_identifier_and_private_key_are_immutable_after_first_commit() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let mut store = populated(fixture.path());
     assert!(matches!(
         publish(
@@ -192,7 +166,7 @@ fn node_identifier_and_private_key_are_immutable_after_first_commit() {
 
 #[test]
 fn a_second_store_open_is_nonblocking_and_rejected_until_lock_drop() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let store = Store::open(fixture.path()).unwrap();
     assert!(matches!(
         Store::open(fixture.path()),
@@ -204,7 +178,7 @@ fn a_second_store_open_is_nonblocking_and_rejected_until_lock_drop() {
 
 #[test]
 fn insecure_directory_is_rejected_without_chmod_repair() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(
         Store::open(fixture.path()),
@@ -222,7 +196,7 @@ fn insecure_directory_is_rejected_without_chmod_repair() {
 
 #[test]
 fn symlink_components_and_parent_traversal_are_rejected() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let target = fixture.path().join("real");
     fs::create_dir(&target).unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
@@ -244,7 +218,7 @@ fn symlink_components_and_parent_traversal_are_rejected() {
 #[test]
 fn symlink_or_hardlink_current_state_never_reads_or_replaces_target() {
     for hardlink in [false, true] {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         let target = fixture.path().join("outside");
         private_write(&target, b"do not read or replace");
         let current = fixture.path().join("state.json");
@@ -260,7 +234,7 @@ fn symlink_or_hardlink_current_state_never_reads_or_replaces_target() {
 
 #[test]
 fn permissive_current_file_is_rejected_without_repair() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     drop(populated(fixture.path()));
     let current = fixture.path().join("state.json");
     fs::set_permissions(&current, fs::Permissions::from_mode(0o644)).unwrap();
@@ -274,7 +248,7 @@ fn permissive_current_file_is_rejected_without_repair() {
 #[test]
 fn suspicious_pending_entries_are_not_unlinked_or_truncated() {
     for hardlink in [false, true] {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         let mut store = populated(fixture.path());
         let target = fixture.path().join("outside");
         private_write(&target, b"preserve external contents");
@@ -296,7 +270,7 @@ fn suspicious_pending_entries_are_not_unlinked_or_truncated() {
 
 #[test]
 fn incomplete_pending_is_not_promoted_and_can_be_replaced_by_later_commit() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     drop(populated(fixture.path()));
     private_write(&fixture.path().join(".pending"), b"{incomplete");
     assert_loaded(fixture.path(), 1);
@@ -313,7 +287,7 @@ fn failed_initial_commit_does_not_publish_identity_or_configuration() {
         CommitStage::AfterWrite,
         CommitStage::AfterFileSync,
     ] {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         let mut store = Store::open(fixture.path()).unwrap();
         assert!(matches!(
             publish_at(&mut store, &config(1), &node(), &key(), |at| {
@@ -345,7 +319,7 @@ fn failed_initial_commit_does_not_publish_identity_or_configuration() {
 
 #[test]
 fn malformed_current_fails_closed_instead_of_loading_pending() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     drop(populated(fixture.path()));
     let current = fixture.path().join("state.json");
     let complete = fs::read(&current).unwrap();
@@ -361,7 +335,7 @@ fn oversized_regular_state_is_rejected() {
     // zeros or a truncated document could be rejected solely for invalid syntax.
     let maximum = wgfeel_core::MAX_PROJECTION_BYTES + 65_536;
     for (size, accepted) in [(maximum, true), (maximum + 1, false)] {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         let mut input = envelope(VALID_CONFIG, "3").into_bytes();
         input.resize(size, b' ');
         private_write(&fixture.path().join("state.json"), &input);
@@ -395,7 +369,7 @@ fn storage_versions_unknown_fields_and_duplicate_envelope_fields_fail_closed() {
         envelope(VALID_CONFIG, "3,\"unexpected\":true"),
     ];
     for input in inputs {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         private_write(&fixture.path().join("state.json"), input.as_bytes());
         let store = Store::open(fixture.path()).unwrap();
         assert!(matches!(store.load(), Err(StoreError::InvalidState)));
@@ -421,13 +395,13 @@ fn stored_private_key_requires_exactly_32_valid_bytes_and_nonzero_value() {
         std::iter::repeat_n("0", 32).collect::<Vec<_>>().join(","),
     ];
     for bytes in cases {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         let input = envelope(VALID_CONFIG, "3").replace(&valid, &format!("[{bytes}]"));
         private_write(&fixture.path().join("state.json"), input.as_bytes());
         let store = Store::open(fixture.path()).unwrap();
         assert!(matches!(store.load(), Err(StoreError::InvalidState)));
     }
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let duplicate = envelope(VALID_CONFIG, "3").replace(
         &format!("\"service_private_key\":{valid}"),
         &format!("\"service_private_key\":{valid},\"service_private_key\":{valid}"),
@@ -439,7 +413,7 @@ fn stored_private_key_requires_exactly_32_valid_bytes_and_nonzero_value() {
 
 #[test]
 fn nested_config_duplicate_fields_cannot_disappear_in_intermediate_json_value() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let duplicate = r#"{"schema_version":1,"generation":1,"generation":2,"networks":[],"policy":{"global_rules":[],"local_rules":[],"grants":[]}}"#;
     private_write(
         &fixture.path().join("state.json"),
@@ -451,7 +425,7 @@ fn nested_config_duplicate_fields_cannot_disappear_in_intermediate_json_value() 
 
 #[test]
 fn malformed_state_diagnostics_do_not_echo_private_values() {
-    let fixture = TestDirectory::new();
+    let fixture = TestDirectory::create();
     let secret_marker = "NEVER_LOG_THIS_PRIVATE_MATERIAL";
     let input = format!("{{\"storage_version\":3,\"service_private_key\":\"{secret_marker}\"}}");
     private_write(&fixture.path().join("state.json"), input.as_bytes());
@@ -470,7 +444,7 @@ fn injected_prepublication_errors_preserve_previous_revision() {
         CommitStage::AfterWrite,
         CommitStage::AfterFileSync,
     ] {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         let mut store = populated(fixture.path());
         let result = publish_at(&mut store, &config(2), &node(), &key(), |at| {
             if at == stage {
@@ -488,7 +462,7 @@ fn injected_prepublication_errors_preserve_previous_revision() {
 #[test]
 fn injected_postpublication_errors_report_uncertainty_and_require_reload() {
     for stage in [CommitStage::AfterRename, CommitStage::AfterDirectorySync] {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         let mut store = populated(fixture.path());
         let result = publish_at(&mut store, &config(2), &node(), &key(), |at| {
             if at == stage {
@@ -522,7 +496,7 @@ fn stage_name(stage: CommitStage) -> &'static str {
 fn special_current_and_pending_entries_are_rejected_without_blocking_or_unlinking() {
     for pending in [false, true] {
         for fifo in [false, true] {
-            let fixture = TestDirectory::new();
+            let fixture = TestDirectory::create();
             if pending {
                 drop(populated(fixture.path()));
             }
@@ -619,7 +593,7 @@ fn process_death_at_each_commit_stage_recovers_only_published_state_and_releases
         CommitStage::AfterRename,
         CommitStage::AfterDirectorySync,
     ] {
-        let fixture = TestDirectory::new();
+        let fixture = TestDirectory::create();
         drop(populated(fixture.path()));
         let child = spawn_paused_writer(fixture.path(), stage);
         assert!(matches!(

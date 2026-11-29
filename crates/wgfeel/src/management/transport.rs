@@ -13,7 +13,6 @@ pub(super) struct Tunnel {
     gateway: Gateway,
     udp: UdpTransport,
     peer: PeerId,
-    peers: Vec<PeerConfig>,
     tick: Instant,
 }
 impl Tunnel {
@@ -38,7 +37,7 @@ impl Tunnel {
                 key,
                 vec![PeerConfig {
                     id: peer.clone(),
-                    public_key: public.clone(),
+                    public_key: public,
                 }],
             )],
             Limits::default(),
@@ -47,10 +46,6 @@ impl Tunnel {
         Ok(Self {
             gateway,
             udp,
-            peers: vec![PeerConfig {
-                id: peer.clone(),
-                public_key: public,
-            }],
             peer,
             tick: Instant::now(),
         })
@@ -79,17 +74,6 @@ impl Tunnel {
         Ok(())
     }
     pub(super) fn poll(&mut self, mut receive: impl FnMut(&[u8])) -> Result<(), &'static str> {
-        let expected = self.peer.clone();
-        self.poll_peers(|peer, packet| {
-            if peer == &expected {
-                receive(packet);
-            }
-        })
-    }
-    pub(super) fn poll_peers(
-        &mut self,
-        mut receive: impl FnMut(&PeerId, &[u8]),
-    ) -> Result<(), &'static str> {
         // Fixed per-turn ingress budget; unauthenticated noise cannot prevent
         // signal processing, local API work or protocol timers.
         for _ in 0..32 {
@@ -98,31 +82,20 @@ impl Tunnel {
                     context: ContextId::Service,
                     peer,
                     packet,
-                })) => receive(&peer, packet.as_bytes()),
+                })) if peer == self.peer => receive(packet.as_bytes()),
                 Ok(_) | Err(TransportError::WireGuard(_)) => (),
                 Err(_) => return Err("service WireGuard receive failed"),
             }
         }
         if self.tick.elapsed() >= Duration::from_millis(100) {
             self.tick = Instant::now();
-            for index in 0..self.peers.len() {
-                let peer = self.peers[index].id.clone();
-                let result = self.gateway.tick_datagram(&ContextId::Service, &peer);
-                self.peer_timer_result(&peer, result)?;
-            }
+            let result = self.gateway.tick_datagram(&ContextId::Service, &self.peer);
+            self.timer_result(result)?;
         }
         Ok(())
     }
-    #[cfg(test)]
     fn timer_result(
         &mut self,
-        result: Result<Option<DatagramEvent>, WireGuardError>,
-    ) -> Result<(), &'static str> {
-        self.peer_timer_result(&self.peer.clone(), result)
-    }
-    fn peer_timer_result(
-        &mut self,
-        peer: &PeerId,
         result: Result<Option<DatagramEvent>, WireGuardError>,
     ) -> Result<(), &'static str> {
         match result {
@@ -136,18 +109,15 @@ impl Tunnel {
             // fail, while a normal disconnect leaves Management available.
             Err(WireGuardError::Protocol) => self
                 .gateway
-                .reset(&ContextId::Service, peer)
+                .reset(&ContextId::Service, &self.peer)
                 .map_err(|_| "service WireGuard state invalid"),
             Err(_) => Err("service WireGuard timer failed"),
         }
     }
     pub(super) fn send(&mut self, packet: &[u8]) -> Result<(), &'static str> {
-        self.send_peer(&self.peer.clone(), packet)
-    }
-    pub(super) fn send_peer(&mut self, peer: &PeerId, packet: &[u8]) -> Result<(), &'static str> {
         match self
             .gateway
-            .send_datagram(&ContextId::Service, peer, packet)
+            .send_datagram(&ContextId::Service, &self.peer, packet)
         {
             Ok(event) => self
                 .udp

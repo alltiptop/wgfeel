@@ -1,9 +1,6 @@
 //! Directed UDP validation, per-entry quotas and incremental recipient selection.
-use crate::{
-    ForwardError, PacketBytes, PeerId,
-    framing::{self, finish, sum},
-    mesh::BroadcastTraffic,
-};
+use crate::{ForwardError, PacketBytes, PeerId, framing, mesh::BroadcastTraffic};
+use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
@@ -25,23 +22,26 @@ impl Packet {
     pub fn new(packet: PacketBytes, source: Ipv4Addr) -> Result<Self, ForwardError> {
         let b = packet.as_bytes();
         framing::ip_length(b, false).map_err(|_| ForwardError::InvalidPacket)?;
+        let ip = Ipv4Packet::new_unchecked(b);
         if b.len() < 28
             || b[0] != 0x45
-            || b[9] != 17
+            || ip.next_header() != IpProtocol::Udp
             || u16::from_be_bytes([b[6], b[7]]) & !0x4000 != 0
         {
             return Err(ForwardError::UnsupportedPacket);
         }
-        if b[8] == 0 {
+        if ip.hop_limit() == 0 {
             return Err(ForwardError::HopLimitExceeded);
         }
-        if b[12..16] != source.octets() || b[16..20] != INTERNAL_BROADCAST_IPV4.octets() {
+        if ip.src_addr() != source || ip.dst_addr() != INTERNAL_BROADCAST_IPV4 {
             return Err(ForwardError::SourceMismatch);
         }
-        if finish(sum(&b[..20])) != 0
-            || usize::from(u16::from_be_bytes([b[24], b[25]])) != b.len() - 20
-            || b[22..24] == [0, 0]
-            || (b[26..28] != [0, 0] && udp_checksum(b) != 0)
+        let payload = ip.payload();
+        let udp = UdpPacket::new_checked(payload).map_err(|_| ForwardError::InvalidPacket)?;
+        if !ip.verify_checksum()
+            || usize::from(udp.len()) != payload.len()
+            || udp.dst_port() == 0
+            || !udp.verify_checksum(&source.into(), &INTERNAL_BROADCAST_IPV4.into())
         {
             return Err(ForwardError::InvalidPacket);
         }
@@ -55,22 +55,16 @@ impl Packet {
     }
     pub fn unicast(&self, target: Ipv4Addr) -> PacketBytes {
         let mut copy = PacketBytes(self.original().to_vec());
-        let b = &mut copy.0;
-        b[16..20].copy_from_slice(&target.octets());
-        b[10..12].fill(0);
-        let ip = finish(sum(&b[..20]));
-        b[10..12].copy_from_slice(&ip.to_be_bytes());
-        if b[26..28] != [0, 0] {
-            b[26..28].fill(0);
-            let checksum = udp_checksum(b);
-            b[26..28]
-                .copy_from_slice(&(if checksum == 0 { u16::MAX } else { checksum }).to_be_bytes());
+        let mut ip = Ipv4Packet::new_unchecked(&mut copy.0);
+        let source = ip.src_addr();
+        ip.set_dst_addr(target);
+        ip.fill_checksum();
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        if udp.checksum() != 0 {
+            udp.fill_checksum(&source.into(), &target.into());
         }
         copy
     }
-}
-fn udp_checksum(b: &[u8]) -> u16 {
-    finish(sum(&b[12..20]) + 17 + u32::from(u16::from_be_bytes([b[24], b[25]])) + sum(&b[20..]))
 }
 
 const TOKEN: u64 = 1_000_000_000;
@@ -220,7 +214,6 @@ impl Scan {
         &mut self,
         projection: &GatewayProjection,
         online: impl Fn(&PeerId) -> bool,
-        remote: bool,
         now: Instant,
     ) -> (Vec<Target>, bool) {
         let mut targets = vec![];
@@ -239,7 +232,7 @@ impl Scan {
         for device in network.devices().iter().skip(self.cursor).take(SCAN) {
             self.cursor += 1;
             let home = device.gateway().unwrap_or(own);
-            if home != own && (!remote || &self.origin != own || self.sent.contains(home)) {
+            if home != own && (&self.origin != own || self.sent.contains(home)) {
                 continue;
             }
             let dest = Endpoint::new(network.id().clone(), device.id().clone());

@@ -3,6 +3,8 @@ use std::path::Path;
 use wgfeel_core::{DevicePublicKey, DomainError, ManagementChangeError, NodeId};
 use wgfeel_store::{ManagementStore, StoreError};
 
+mod device_invitation;
+pub use device_invitation::is_device_invitation_format;
 mod egress;
 pub use egress::preview_egress_profile;
 mod enrollment;
@@ -10,6 +12,11 @@ mod enrollment_api;
 mod models;
 mod openapi;
 mod operations;
+mod profile;
+pub use profile::{
+    MAX_PROFILE_PARAMETERS_BYTES, ProfileFields, ProfileParameters, ProfilePeer, SplitDns,
+    registration_public_key,
+};
 mod provision;
 mod routes;
 pub use enrollment::{EnrollmentError, INVITATION_LIFETIME, MAX_INVITATIONS};
@@ -19,10 +26,17 @@ pub use openapi::render_openapi;
 pub use wgfeel_protocol::{http, tcp};
 
 pub use wgfeel_protocol::{MAX_REQUEST_BODY, Request, Response, decode_key};
+struct Acknowledged {
+    key: DevicePublicKey,
+    revision: Option<u64>,
+    device_pairs: bool,
+}
+
 pub struct ManagementService {
     store: ManagementStore,
-    delivered: std::collections::BTreeMap<NodeId, u64>,
+    delivered: std::collections::BTreeMap<NodeId, Acknowledged>,
     invitations: enrollment::Invitations,
+    device_invitations: device_invitation::Invitations,
 }
 
 impl ManagementService {
@@ -42,6 +56,17 @@ impl ManagementService {
         id: NodeId,
         key: &DevicePublicKey,
         generation: u64,
+    ) -> Result<(), StoreError> {
+        self.acknowledge_capabilities(id, key, generation, false)
+    }
+
+    /// Capabilities reported by the authenticated recipient of this configuration.
+    pub fn acknowledge_capabilities(
+        &mut self,
+        id: NodeId,
+        key: &DevicePublicKey,
+        generation: u64,
+        device_pairs: bool,
     ) -> Result<(), StoreError> {
         let state = self.delivery_snapshot()?;
         self.delivered.retain(|id, _| {
@@ -72,6 +97,32 @@ impl ManagementService {
         if node.service_public_key() != key {
             return Err(StoreError::IdentityChanged);
         }
+        // An older recipient may be introduced to a network after activation.
+        // Its unqualified ACK cannot confirm a pair, or its later revocation.
+        if !device_pairs
+            && node.traffic().carries_user_traffic()
+            && state
+                .document()
+                .routing()
+                .config()
+                .networks()
+                .iter()
+                .any(|network| {
+                    network.requires_device_pair_support() && node.networks().contains(network.id())
+                })
+        {
+            self.delivered.insert(
+                id,
+                Acknowledged {
+                    key: key.clone(),
+                    revision: None,
+                    device_pairs: false,
+                },
+            );
+            return Err(StoreError::InvalidConfig(
+                DomainError::UnsupportedSchemaVersion,
+            ));
+        }
         if state
             .document()
             .routing()
@@ -82,7 +133,14 @@ impl ManagementService {
         {
             self.store.acknowledge_release(&id, key, generation)?;
         }
-        self.delivered.insert(id, generation);
+        self.delivered.insert(
+            id,
+            Acknowledged {
+                key: key.clone(),
+                revision: Some(generation),
+                device_pairs,
+            },
+        );
         Ok(())
     }
     /// Private transport identity; callers must not serialize or log this tuple.
@@ -119,6 +177,7 @@ impl ManagementService {
             store,
             delivered: std::collections::BTreeMap::new(),
             invitations: enrollment::Invitations::default(),
+            device_invitations: device_invitation::Invitations::default(),
         })
     }
 
@@ -132,7 +191,9 @@ impl ManagementService {
     /// Only for an owner-authenticated Unix peer. Never call for network traffic.
     /// Explicit bearer headers still require verification, even on this transport.
     pub fn handle_local(&mut self, request: Request<'_>) -> Response {
-        let local = request.authorization.is_none() && !routes::is_schema_path(request.target);
+        let local = request.authorization.is_none()
+            && !routes::is_schema_path(request.target)
+            && request.target != device_invitation::REDEEM_PATH;
         match self.dispatch(request, local) {
             Ok(response) => response,
             Err(error) => Response::error(error.0, error.1),
@@ -162,6 +223,12 @@ impl ManagementService {
             .ok_or(ApiError(503, "unavailable"))?;
         if supplied.is_some_and(|token| !state.admin_verifier().verify(token.as_slice())) {
             return Err(ApiError(401, "unauthorized"));
+        }
+        if request.target == device_invitation::REDEEM_PATH {
+            if request.method != routes::Kind::Redeem.method() {
+                return Err(ApiError(405, "method_not_allowed"));
+            }
+            return self.redeem_device(&state, request);
         }
         routes::dispatch(self, &state, request)
     }

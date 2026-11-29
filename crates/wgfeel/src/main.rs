@@ -5,10 +5,15 @@ use std::{
 };
 
 use wgfeel_host::{install, output, uninstall};
+mod client_files;
 mod instance;
 mod management;
+mod offline_client;
 
 fn run(args: Vec<OsString>) -> Result<(), String> {
+    if args.first().is_some_and(|arg| arg == "client") {
+        return offline_client::run(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "join") {
         return wgfeel_node::join(&args[1..]).map_err(str::to_owned);
     }

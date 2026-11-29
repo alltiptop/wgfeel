@@ -1,16 +1,15 @@
-use crate::{ContextId, DatagramEvent, Gateway, PacketBytes, PeerId, WireGuardError, framing};
+use crate::{ContextId, PacketBytes, PeerId, framing};
 use gotatun::packet::{
     Decoder, Ipv4, Ipv4Decoder, Tcp, TcpDecoder, Udp, UdpDecoder, checksum_ipv4_with_skip,
 };
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 use wgfeel_core::{Action, Endpoint, GatewayProjection, RouteError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardError {
-    MissingProjection,
     InvalidPacket,
     UnsupportedPacket,
     SourceMismatch,
@@ -19,7 +18,6 @@ pub enum ForwardError {
     Denied,
     NotLocal,
     HopLimitExceeded,
-    WireGuard(WireGuardError),
 }
 
 impl fmt::Display for ForwardError {
@@ -28,147 +26,6 @@ impl fmt::Display for ForwardError {
     }
 }
 impl std::error::Error for ForwardError {}
-
-pub(crate) struct LocalBroadcast {
-    scan: crate::broadcast::Scan,
-    packet: crate::broadcast::Packet,
-    outputs: std::collections::VecDeque<DatagramEvent>,
-    last: bool,
-}
-
-impl Gateway {
-    /// Authenticate one encrypted datagram and forward permitted tenant traffic
-    /// directly to established local peers. Directed broadcast can leave bounded
-    /// continuation work for `drain_local_broadcast`.
-    pub fn receive_local_datagram(
-        &mut self,
-        source: SocketAddr,
-        bytes: &[u8],
-    ) -> Result<Option<DatagramEvent>, ForwardError> {
-        if self.projection().is_none() {
-            return Err(ForwardError::MissingProjection);
-        }
-        match self
-            .receive_datagram(source, bytes)
-            .map_err(ForwardError::WireGuard)?
-        {
-            Some(DatagramEvent::Plaintext {
-                context,
-                peer,
-                packet,
-            }) => {
-                if let (ContextId::Tenant(network), PeerId::Device(id)) = (&context, &peer)
-                    && packet.as_bytes().get(16..20)
-                        == Some(&wgfeel_core::INTERNAL_BROADCAST_IPV4.octets())
-                    && packet.as_bytes()[0] >> 4 == 4
-                {
-                    if self.broadcast_jobs.len() >= crate::broadcast::MAX_JOBS
-                        || self
-                            .broadcast_jobs
-                            .iter()
-                            .any(|j| j.scan.source.network() == network)
-                    {
-                        return Ok(None);
-                    }
-                    let projection = self
-                        .projection
-                        .as_ref()
-                        .ok_or(ForwardError::MissingProjection)?;
-                    let source = Endpoint::new(network.clone(), id.clone());
-                    let (scan, packet) = crate::broadcast::Scan::start(
-                        projection,
-                        source,
-                        projection.recipient(),
-                        packet,
-                        &mut self.broadcast_limits,
-                        std::time::Instant::now(),
-                    )?;
-                    self.broadcast_jobs.push_back(LocalBroadcast {
-                        scan,
-                        packet,
-                        outputs: Default::default(),
-                        last: false,
-                    });
-                    self.drain_local_broadcast()
-                } else {
-                    self.forward_local(context, peer, packet).map(Some)
-                }
-            }
-            event => Ok(event),
-        }
-    }
-
-    /// Advance one local discovery job and publish at most one encrypted datagram.
-    pub fn drain_local_broadcast(&mut self) -> Result<Option<DatagramEvent>, ForwardError> {
-        let Some(mut job) = self.broadcast_jobs.pop_front() else {
-            return Ok(None);
-        };
-        let now = std::time::Instant::now();
-        if now >= job.scan.expires {
-            return Ok(None);
-        }
-        if job.outputs.is_empty() && !job.last {
-            let projection = self
-                .projection
-                .as_ref()
-                .ok_or(ForwardError::MissingProjection)?;
-            let ctx = ContextId::Tenant(job.scan.source.network().clone());
-            let online = |peer: &PeerId| self.endpoint(&ctx, peer).ok().flatten().is_some();
-            let (mut targets, last) = job.scan.next(projection, online, false, now);
-            let exhausted =
-                self.broadcast_limits
-                    .charge_batch(job.scan.source.network(), &mut targets, now);
-            job.last = last || exhausted;
-            for target in targets {
-                let ip = target.rewrite.ok_or(ForwardError::NotLocal)?;
-                match self.send_datagram(&ctx, &target.peer, job.packet.unicast(ip).as_bytes()) {
-                    Ok(event) => job.outputs.push_back(event),
-                    Err(WireGuardError::NoEndpoint | WireGuardError::NoSession) => (),
-                    Err(e) => return Err(ForwardError::WireGuard(e)),
-                }
-            }
-        }
-        let result = job.outputs.pop_front();
-        if !job.last || !job.outputs.is_empty() {
-            self.broadcast_jobs.push_back(job);
-        }
-        Ok(result)
-    }
-
-    fn forward_local(
-        &mut self,
-        context: ContextId,
-        peer: PeerId,
-        packet: PacketBytes,
-    ) -> Result<DatagramEvent, ForwardError> {
-        let projection = self.projection().ok_or(ForwardError::MissingProjection)?;
-        let (destination, packet) = authorize_local(projection, context, peer, packet)?;
-        self.send_datagram(
-            &ContextId::Tenant(destination.network().clone()),
-            &PeerId::Device(destination.device().clone()),
-            packet.as_bytes(),
-        )
-        .map_err(ForwardError::WireGuard)
-    }
-}
-
-/// Trusted shared forwarding policy for already authenticated channel/peer
-/// metadata. This remains crate-private: it is not a plaintext ingress API.
-pub(crate) fn authorize_local(
-    projection: &GatewayProjection,
-    context: ContextId,
-    peer: PeerId,
-    packet: PacketBytes,
-) -> Result<(Endpoint, PacketBytes), ForwardError> {
-    if !matches!(peer, PeerId::Device(_)) {
-        return Err(ForwardError::NotLocal);
-    }
-    let (traffic, home, packet) = authorize_routed(projection, context, peer, packet)?;
-    if home.is_some_and(|home| home != *projection.recipient()) {
-        return Err(ForwardError::NotLocal);
-    }
-    Ok((traffic.destination, packet))
-}
 
 pub(crate) fn authorize_routed(
     projection: &GatewayProjection,
@@ -232,6 +89,12 @@ pub(crate) fn authorize_routed(
             RouteError::UnknownDestination => ForwardError::UnknownDestination,
             RouteError::AmbiguousDestination => ForwardError::AmbiguousDestination,
         })?;
+    if crate::client_transport::is_pair_transport(packet.as_bytes())
+        && (!crate::client_transport::valid_pair_transport(packet.as_bytes())
+            || !projection.config().pair_permitted(&source, &destination))
+    {
+        return Err(ForwardError::Denied);
+    }
     if !projection
         .assignment()
         .tenants()
@@ -308,6 +171,9 @@ pub(crate) fn authorize_dns(
     };
     if !wgfeel_core::is_dns_address(service) {
         return Ok(false);
+    }
+    if crate::client_transport::is_pair_transport(bytes) {
+        return Err(ForwardError::Denied);
     }
     let (ContextId::Tenant(network), PeerId::Device(id)) = (context, peer) else {
         return Err(ForwardError::Denied);
@@ -424,3 +290,6 @@ fn parse(bytes: &[u8]) -> Result<ParsedIp, ForwardError> {
         transport_offset: if source.is_ipv4() { 20 } else { 40 },
     })
 }
+
+#[cfg(test)]
+mod tests;

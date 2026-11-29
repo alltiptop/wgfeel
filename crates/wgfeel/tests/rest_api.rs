@@ -211,10 +211,7 @@ fn external_http_requires_a_token_excludes_internal_rpc_and_changes_port_atomica
         401
     );
     let response = exchange(next, Some(token), schema);
-    assert_eq!(
-        (response.status, response.generation, response.is_config),
-        (200, Some(1), false)
-    );
+    assert_eq!((response.status, response.generation), (200, Some(1)));
     assert_eq!(
         response.body.as_slice(),
         include_bytes!("../../../docs/openapi.json").as_slice()
@@ -428,4 +425,171 @@ fn stopped_main_can_enable_http_and_rejects_invalid_or_occupied_ports_without_wr
         TcpListener::bind(address).is_ok(),
         "offline command must not retain a listener"
     );
+}
+
+#[test]
+fn http_device_enrollment_requires_both_tokens_and_registers_exactly_one_key() {
+    use serde_json::{Value, json};
+
+    let (root, _, address, main) = start_external("device-invitation");
+    let state = root.0.join("state");
+    let (admin, revision) = rotate_token(&state);
+    let post = |path: &str, token: &str, revision: Option<u64>, body: Value| {
+        let revision = revision.map(|r| format!("\"{r}\""));
+        tcp_exchange(
+            address,
+            &http::encode_request(Request {
+                method: "POST",
+                target: path,
+                authorization: Some(&format!("Bearer {token}")),
+                if_match: revision.as_deref(),
+                body: &serde_json::to_vec(&body).unwrap(),
+            })
+            .unwrap(),
+        )
+    };
+    let create = post(
+        "/api/v1/users",
+        &admin,
+        Some(revision),
+        json!({"name": "Alice"}),
+    );
+    assert_eq!(create.status, 201);
+    let user: Value = serde_json::from_slice(&create.body).unwrap();
+    let id = user["id"].as_str().unwrap();
+    let invite = post(
+        &format!("/api/v1/users/{id}/device-invitations"),
+        &admin,
+        create.generation,
+        json!({}),
+    );
+    assert_eq!(invite.status, 201);
+    let issued: Value = serde_json::from_slice(&invite.body).unwrap();
+    let token = issued["token"].as_str().unwrap();
+    assert_eq!(exchange(address, Some(token), "/api/v1/users").status, 401);
+    let path = "/api/v1/device-enrollment";
+    assert_eq!(
+        post(
+            path,
+            &admin,
+            None,
+            json!({"device_token": token,"user_id":"other","public_key":STANDARD.encode([62;32])})
+        )
+        .status,
+        400
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    let public = STANDARD.encode([62; 32]);
+    assert_eq!(
+        post(
+            path,
+            token,
+            None,
+            json!({"device_token":token,"name":"Phone","public_key":public})
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        post(
+            path,
+            &admin,
+            None,
+            json!({"name":"Phone","public_key":public})
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            path,
+            &admin,
+            None,
+            json!({"device_token":token,"public_key":public})
+        )
+        .status,
+        422
+    );
+    assert_eq!(
+        post(
+            path,
+            &admin,
+            None,
+            json!({"device_token":admin.as_str(),"name":"Phone","public_key":public})
+        )
+        .status,
+        401
+    );
+    // Restore the listener's normal request budget before the two simultaneous claims.
+    std::thread::sleep(Duration::from_secs(1));
+    let race = std::sync::Barrier::new(2);
+    let submit = |seed| {
+        race.wait();
+        let public = STANDARD.encode([seed; 32]);
+        (
+            post(
+                path,
+                &admin,
+                None,
+                json!({"device_token":token,"name":"Phone","public_key":public}),
+            ),
+            public,
+        )
+    };
+    let replies = std::thread::scope(|claims| {
+        let a = claims.spawn(|| submit(61));
+        let b = submit(62);
+        [a.join().unwrap(), b]
+    });
+    let mut statuses = replies.each_ref().map(|r| r.0.status);
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 401]);
+    let (success, public) = replies.iter().find(|r| r.0.status == 201).unwrap();
+    let params = wgfeel_management::ProfileParameters::from_json(&success.body).unwrap();
+    assert_eq!(params.user_id().as_str(), id);
+    assert_eq!(
+        STANDARD.encode(params.device_public_key().as_bytes()),
+        *public
+    );
+    let users = exchange(address, Some(&admin), "/api/v1/users");
+    let users: Value = serde_json::from_slice(&users.body).unwrap();
+    assert_eq!(users["users"][0]["devices"].as_array().unwrap().len(), 1);
+    let saved = &users["users"][0]["devices"][0];
+    assert_eq!(saved["metadata"]["name"], "Phone");
+    assert_eq!(saved["id"], params.device_id().as_str());
+    assert!(!params.addresses().is_empty());
+    assert_eq!(saved["addresses"], json!(params.addresses()));
+    let pending = post(
+        &format!("/api/v1/users/{id}/device-invitations"),
+        &admin,
+        success.generation,
+        json!({"name":"Laptop"}),
+    );
+    assert_eq!(pending.status, 201);
+    let pending: Value = serde_json::from_slice(&pending.body).unwrap();
+    let unused = pending["token"].as_str().unwrap();
+    let disk = fs::read_to_string(state.join("state.json")).unwrap();
+    assert!(!disk.contains(token) && !disk.contains(unused));
+    main.terminate().unwrap();
+    let mut restarted = command(vec![
+        "serve".into(),
+        "--control".into(),
+        "main".into(),
+        "--state-dir".into(),
+        state.into(),
+    ]);
+    restarted.next_stdout_line(WAIT).unwrap();
+    for old in [token, unused] {
+        assert_eq!(
+            post(
+                path,
+                &admin,
+                None,
+                json!({"device_token":old,"name":"Laptop","public_key":STANDARD.encode([63;32])})
+            )
+            .status,
+            401
+        );
+    }
+    restarted.terminate().unwrap();
 }

@@ -3,23 +3,21 @@
 //! These endpoints accept only the fixed administrator/server IP pair. The
 //! caller must authenticate WireGuard before supplying packets here. They do
 //! not open host sockets, and a successful TCP exchange is not authentication.
-use crate::{Handler, Response, http};
+pub use crate::device::{MAX_PACKET_QUEUE, MTU};
+use crate::{Handler, Response, device::PacketDevice, http};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
-    phy::{self, DeviceCapabilities, Medium},
     socket::tcp,
     time::Instant,
     wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket},
 };
-use std::{collections::VecDeque, fmt, time::Duration};
+use std::{fmt, time::Duration};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const SERVER_IP: [u8; 4] = [10, 253, 0, 1];
 pub const ADMIN_IP: [u8; 4] = [10, 253, 0, 2];
 pub const API_PORT: u16 = 80;
-pub const MTU: usize = 1280;
 pub const SERVER_SOCKETS: usize = 8;
-pub const MAX_PACKET_QUEUE: usize = 16;
 /// The sender and pinned-authority receiver use the same inactivity budget.
 pub const DISTRIBUTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SOCKET_BUFFER_BYTES: usize = 16_384;
@@ -69,73 +67,6 @@ impl Buffers {
     }
 }
 
-struct PacketDevice {
-    ingress: VecDeque<Zeroizing<Vec<u8>>>,
-    egress: VecDeque<Zeroizing<Vec<u8>>>,
-}
-impl PacketDevice {
-    fn new() -> Self {
-        Self {
-            ingress: VecDeque::with_capacity(MAX_PACKET_QUEUE),
-            egress: VecDeque::with_capacity(MAX_PACKET_QUEUE),
-        }
-    }
-    fn receive_packet(&mut self, frame: &[u8]) -> Result<(), TcpError> {
-        if self.ingress.len() == MAX_PACKET_QUEUE {
-            return Err(TcpError::QueueFull);
-        }
-        // Allocate once before copying any plaintext or credential bytes.
-        let mut bytes = Zeroizing::new(Vec::with_capacity(MTU));
-        bytes.extend_from_slice(frame);
-        self.ingress.push_back(bytes);
-        Ok(())
-    }
-}
-struct RxToken(Zeroizing<Vec<u8>>);
-struct TxToken<'a>(&'a mut VecDeque<Zeroizing<Vec<u8>>>);
-impl phy::RxToken for RxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-impl phy::TxToken for TxToken<'_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        // smoltcp derives outgoing segment sizes from this device's MTU.
-        let mut packet = Zeroizing::new(Vec::with_capacity(MTU));
-        packet.resize(len, 0);
-        let result = f(&mut packet);
-        self.0.push_back(packet);
-        result
-    }
-}
-impl phy::Device for PacketDevice {
-    type RxToken<'a> = RxToken;
-    type TxToken<'a> = TxToken<'a>;
-    fn receive(&mut self, _now: Instant) -> Option<(RxToken, TxToken<'_>)> {
-        if self.egress.len() == MAX_PACKET_QUEUE {
-            return None;
-        }
-        let packet = self.ingress.pop_front()?;
-        Some((RxToken(packet), TxToken(&mut self.egress)))
-    }
-    fn transmit(&mut self, _now: Instant) -> Option<TxToken<'_>> {
-        (self.egress.len() < MAX_PACKET_QUEUE).then_some(TxToken(&mut self.egress))
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
-        caps.max_burst_size = Some(MAX_PACKET_QUEUE);
-        caps
-    }
-}
-
 struct Stack<'a> {
     interface: Interface,
     sockets: SocketSet<'a>,
@@ -145,7 +76,7 @@ struct Stack<'a> {
 }
 impl<'a> Stack<'a> {
     fn new(buffers: &'a mut Buffers, seed: u64, local: [u8; 4]) -> Self {
-        let mut device = PacketDevice::new();
+        let mut device = PacketDevice::default();
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = seed;
         let mut interface = Interface::new(config, &mut device, Instant::ZERO);
@@ -195,7 +126,8 @@ impl<'a> Stack<'a> {
     }
 }
 
-fn validate_packet(
+fn receive_packet(
+    device: &mut PacketDevice,
     frame: &[u8],
     source: [u8; 4],
     destination: [u8; 4],
@@ -228,7 +160,10 @@ fn validate_packet(
     {
         return Err(TcpError::InvalidPacket);
     }
-    Ok(())
+    device
+        .enqueue(frame)
+        .then_some(())
+        .ok_or(TcpError::QueueFull)
 }
 
 fn erase(bytes: &mut Zeroizing<Vec<u8>>) {
@@ -346,8 +281,14 @@ impl<'a> Server<'a> {
         })
     }
     pub fn receive(&mut self, frame: &[u8]) -> Result<(), TcpError> {
-        validate_packet(frame, ADMIN_IP, SERVER_IP, None, API_PORT)?;
-        self.stack.device.receive_packet(frame)
+        receive_packet(
+            &mut self.stack.device,
+            frame,
+            ADMIN_IP,
+            SERVER_IP,
+            None,
+            API_PORT,
+        )
     }
     /// Erase a single-peer stream before reassigning its storage to another
     /// authenticated peer. No queued request or response crosses identities.
@@ -359,8 +300,7 @@ impl<'a> Server<'a> {
     }
     /// Retire every stream when the underlying WireGuard context is replaced.
     pub fn reset_connections(&mut self) -> Result<(), TcpError> {
-        self.stack.device.ingress.clear();
-        self.stack.device.egress.clear();
+        self.stack.device.clear();
         for (connection, handle) in self.connections.iter_mut().zip(&self.stack.handles) {
             connection.reset();
             let socket = self.stack.sockets.get_mut::<tcp::Socket>(*handle);
@@ -449,7 +389,7 @@ impl<'a> Server<'a> {
         Ok(())
     }
     pub fn take_packet(&mut self) -> Option<Zeroizing<Vec<u8>>> {
-        self.stack.device.egress.pop_front()
+        self.stack.device.take_packet()
     }
 }
 
@@ -508,8 +448,14 @@ impl<'a> Client<'a> {
         })
     }
     pub fn receive(&mut self, frame: &[u8]) -> Result<(), TcpError> {
-        validate_packet(frame, SERVER_IP, ADMIN_IP, Some(API_PORT), self.port)?;
-        self.stack.device.receive_packet(frame)
+        receive_packet(
+            &mut self.stack.device,
+            frame,
+            SERVER_IP,
+            ADMIN_IP,
+            Some(API_PORT),
+            self.port,
+        )
     }
     pub fn poll(&mut self, now: Duration) -> Result<(), TcpError> {
         let time = self.stack.clock(now)?;
@@ -587,7 +533,7 @@ impl<'a> Client<'a> {
         Ok(())
     }
     pub fn take_packet(&mut self) -> Option<Zeroizing<Vec<u8>>> {
-        self.stack.device.egress.pop_front()
+        self.stack.device.take_packet()
     }
     pub fn take_response(&mut self) -> Option<Result<Response, TcpError>> {
         self.result.take()

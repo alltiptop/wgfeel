@@ -25,7 +25,11 @@ const USAGE: &str = "usage:
   wgfeel user egress list|set|remove
 
   wgfeel device show [ID]
-  wgfeel device add [--user ID] [--name NAME] [--broadcast on|off|inherit]
+  wgfeel device add [--user ID] [--name NAME] [--public-key-file FILE] [--broadcast on|off|inherit]
+  wgfeel device add --get-token [--user ID] [--name NAME] [--out TOKEN_FILE] [--broadcast on|off|inherit]
+  wgfeel device parameters DEVICE_ID --out FILE
+  wgfeel device pair list --user ID
+  wgfeel device pair add|remove FIRST SECOND --user ID
   wgfeel device broadcast show [ID]
   wgfeel device broadcast set ID on|off|inherit
   wgfeel device delete [ID]
@@ -58,7 +62,7 @@ impl Options {
             if value.starts_with("--") {
                 let next = match value {
                     "--config-stdin" | "--internet" | "--dns-default" | "--unassign"
-                    | "--non-interactive" => "",
+                    | "--non-interactive" | "--devices" | "--get-token" => "",
                     _ => args
                         .next()
                         .and_then(|arg| arg.to_str())

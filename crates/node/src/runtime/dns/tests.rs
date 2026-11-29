@@ -77,7 +77,7 @@ fn independent_answers_and_local_negative_results() {
             .unwrap();
         let answer = |name, kind| {
             resolver::answer(
-                &query(name, kind).to_vec().unwrap(),
+                &query(name, kind),
                 network,
                 &DeviceId::new("pc").unwrap(),
                 &projection,
@@ -119,7 +119,7 @@ fn multiple_questions_and_compression_loops_never_forward() {
         RecordType::A,
     ));
     let reply = resolver::answer(
-        &message.to_vec().unwrap(),
+        &message,
         network,
         &DeviceId::new("pc").unwrap(),
         &projection,
@@ -127,9 +127,7 @@ fn multiple_questions_and_compression_loops_never_forward() {
     .unwrap();
     assert_eq!(reply.metadata.response_code, ResponseCode::FormErr);
     let looped = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1];
-    assert!(
-        resolver::answer(&looped, network, &DeviceId::new("pc").unwrap(), &projection).is_none()
-    );
+    assert!(parse_query(&looped).is_none());
 }
 
 #[test]
@@ -138,7 +136,7 @@ fn disabled_external_resolution_and_udp_truncation() {
     let network = &projection.config().networks()[0];
     let message = query("example.org.", RecordType::A);
     let reply = resolver::answer(
-        &message.to_vec().unwrap(),
+        &message,
         network,
         &DeviceId::new("pc").unwrap(),
         &projection,

@@ -121,7 +121,6 @@ fn replacing_single_peer_session_discards_abandoned_partial_stream_immediately()
                     status: 200,
                     generation: Some(10),
                     body: b"{}".to_vec(),
-                    is_config: false,
                 }
             })
             .unwrap();
@@ -185,7 +184,6 @@ fn internal_distribution_streams_large_snapshots_without_relaxing_admin_limits()
                     status: 200,
                     generation: Some(9),
                     body: b"{\"applied\":true}".to_vec(),
-                    is_config: false,
                 }
             })
             .unwrap();

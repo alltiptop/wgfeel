@@ -119,7 +119,7 @@ fn users(manager: &Fixture, homes: [&NodeId; 2]) -> Vec<Client> {
                 &manager.state(),
                 "POST",
                 &format!("/api/v1/users/{user}/devices"),
-                serde_json::json!({"name":name, "gateway":home}),
+                serde_json::json!({"name":name, "gateway":home, "public_key":new_device_key(manager, user, name)}),
             );
         }
     }
@@ -131,7 +131,7 @@ fn users(manager: &Fixture, homes: [&NodeId; 2]) -> Vec<Client> {
         ("bob", "laptop"),
     ]
     .into_iter()
-    .map(|(user, device)| Client::from_config(&exported(manager, user, device)))
+    .map(|(user, device)| Client::from_config(&native_profile(manager, user, device)))
     .collect();
     assert_eq!(clients[0].address, clients[2].address);
     assert_eq!(clients[1].address, clients[3].address);
@@ -308,8 +308,10 @@ fn common_child_enrollment_applies_main_selected_entry_relay_and_off_policy() {
             .unwrap();
         assert!(
             result.status.success(),
-            "{mode} join: {}",
-            String::from_utf8_lossy(&result.stderr)
+            "{mode} join at child revision {}: {}\ndistribution: {}",
+            node.projection().generation(),
+            String::from_utf8_lossy(&result.stderr),
+            api::json(&manager.state(), "GET", "/api/v1/distribution", Value::Null)
         );
         nodes.push(node);
     }
@@ -365,7 +367,7 @@ fn unified_main_enrolls_children_and_forwards_in_each_traffic_mode() {
                     &manager.state(),
                     "POST",
                     &collection,
-                    serde_json::json!({"name":name,"gateway":first.id,"broadcast":enabled}),
+                    serde_json::json!({"name":name,"gateway":first.id,"broadcast":enabled,"public_key":new_device_key(&manager, &user, name)}),
                 );
             }
             wait_applied(&manager);
@@ -380,11 +382,11 @@ fn unified_main_enrolls_children_and_forwards_in_each_traffic_mode() {
             .into_iter()
             .enumerate()
             {
-                clients[i] = Client::from_config(&exported(&manager, owner, name));
+                clients[i] = Client::from_config(&native_profile(&manager, owner, name));
                 clients[i].establish();
             }
             for name in ["receiver", "excluded"] {
-                let mut client = Client::from_config(&exported(&manager, "alice", name));
+                let mut client = Client::from_config(&native_profile(&manager, "alice", name));
                 client.establish();
                 clients.push(client);
             }

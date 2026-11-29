@@ -7,11 +7,14 @@ use gotatun::{
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
+    path::Path,
     sync::{Arc, Mutex, atomic::AtomicBool},
     thread::{self, JoinHandle},
     time::Instant,
 };
 
+#[path = "device_pair.rs"]
+mod device_pair;
 #[path = "enrollment_acceptance.rs"]
 mod enrollment_acceptance;
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -22,6 +25,7 @@ mod provider_socket;
 // is a controllable link: no host firewall, interface or route is modified.
 struct Links {
     connected: Arc<Mutex<Vec<Vec<bool>>>>,
+    rebind: std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<usize>>,
     done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -39,10 +43,23 @@ impl Links {
         let topology = Arc::clone(&connected);
         let done = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::clone(&done);
+        let (rebind, requests) = std::sync::mpsc::channel::<std::sync::mpsc::SyncSender<usize>>();
         let thread = thread::spawn(move || {
             let mut external: Vec<(usize, SocketAddr, UdpSocket)> = vec![];
             let mut buffer = [0; 1500];
             while !shutdown.load(Ordering::Relaxed) {
+                if let Ok(reply) = requests.try_recv() {
+                    for (_, _, socket) in &mut external {
+                        let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
+                        replacement.set_nonblocking(true).unwrap();
+                        assert_ne!(
+                            replacement.local_addr().unwrap(),
+                            socket.local_addr().unwrap()
+                        );
+                        *socket = replacement;
+                    }
+                    reply.send(external.len()).unwrap();
+                }
                 for (to, socket) in sockets.iter().enumerate() {
                     for _ in 0..64 {
                         let (len, source) = match socket.recv_from(&mut buffer) {
@@ -85,12 +102,19 @@ impl Links {
         (
             Self {
                 connected,
+                rebind,
                 done,
                 thread: Some(thread),
             },
             advertised,
         )
     }
+    fn rebind_external(&self) {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.rebind.send(reply).unwrap();
+        assert!(result.recv_timeout(WAIT).unwrap() >= 2);
+    }
+
     fn connect_only(&self, links: &[(usize, usize)]) {
         let mut connected = self.connected.lock().unwrap();
         for neighbors in connected.iter_mut() {
@@ -349,14 +373,54 @@ fn ids(fixture: &Fixture, username: &str, name: &str) -> (String, String) {
         device["id"].as_str().unwrap().to_owned(),
     )
 }
-fn exported(fixture: &Fixture, user: &str, device: &str) -> Vec<u8> {
-    let (user, device) = ids(fixture, user, device);
+fn offline(args: &[&str]) -> String {
+    let output = spawn(args.iter().map(OsString::from).collect())
+        .wait(WAIT)
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "client operation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim_end().into()
+}
+
+fn path(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn device_key_path(fixture: &Fixture, user: &str, name: &str) -> PathBuf {
+    fixture.0.join(format!("{user}-{name}.key"))
+}
+
+fn new_device_key(fixture: &Fixture, user: &str, name: &str) -> String {
+    let key = device_key_path(fixture, user, name);
+    offline(&["client", "keygen", "--out", path(&key)])
+}
+
+fn native_profile(fixture: &Fixture, username: &str, name: &str) -> Vec<u8> {
+    let (user, device) = ids(fixture, username, name);
     let response = api::get(
         &fixture.state(),
-        &format!("/api/v1/users/{user}/devices/{device}/config"),
+        &format!("/api/v1/users/{user}/devices/{device}/profile-parameters"),
     );
     assert_eq!(response.status, 200);
-    response.body.clone()
+    let local = Fixture::new();
+    let params = local.0.join("params.json");
+    let config = local.0.join("device.conf");
+    fs::write(&params, &response.body).unwrap();
+    offline(&[
+        "client",
+        "profile",
+        "build",
+        "--parameters",
+        path(&params),
+        "--private-key-file",
+        path(&device_key_path(fixture, &user, name)),
+        "--out",
+        path(&config),
+    ]);
+    fs::read(config).unwrap()
 }
 fn applied(fixture: &Fixture, generation: u64, children: &mut Vec<ManagedChild>) {
     let until = Instant::now() + Duration::from_secs(30);
@@ -444,7 +508,7 @@ fn main_entry(measure_auth: bool) {
             &fixture.state(),
             "POST",
             &format!("/api/v1/users/{user}/devices"),
-            serde_json::json!({"name":name}),
+            serde_json::json!({"name":name, "public_key":new_device_key(&fixture, user, name)}),
         );
     }
     let wait_for_main = |generation: u64| {
@@ -464,8 +528,8 @@ fn main_entry(measure_auth: bool) {
         }
     };
     wait_for_main(4);
-    let phone = exported(&fixture, "alice", "phone");
-    let laptop = exported(&fixture, "alice", "laptop");
+    let phone = native_profile(&fixture, "alice", "phone");
+    let laptop = native_profile(&fixture, "alice", "laptop");
     let mut clients = [Client::from_config(&phone), Client::from_config(&laptop)];
     assert!(clients.iter().all(|client| client.endpoint == endpoint));
     for client in &mut clients {
@@ -528,12 +592,62 @@ fn main_entry(measure_auth: bool) {
         &fixture.state(),
         "POST",
         &format!("/api/v1/users/{bob}/devices"),
-        serde_json::json!({"name":"desk"}),
+        serde_json::json!({"name":"desk", "public_key":new_device_key(&fixture, bob, "desk")}),
     );
     wait_for_main(6);
     exchange_with_limits(&mut clients, 0, 1, 74, 1, Duration::from_secs(5));
+    let (alice, phone_id) = ids(&fixture, "alice", "phone");
     server.terminate().unwrap();
+    // Model an upgrade where the client already has a working native profile
+    // and the old main retained a copy of the same private key.
+    let snapshot = fixture.state().join("state.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+    let key = fs::read_to_string(device_key_path(&fixture, &alice, "phone")).unwrap();
+    let scalar = STANDARD.decode(key.trim_end()).unwrap();
+    legacy["management_storage_version"] = 7.into();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("legacy_server_device_keys");
+    legacy["secrets"]["devices"] = serde_json::json!([
+        {"client": alice, "device": phone_id, "private_key": scalar}
+    ]);
+    let network = legacy["document"]["config"]["networks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["id"] == alice)
+        .unwrap();
+    let device = network["devices"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["id"] == phone_id)
+        .unwrap();
+    let public: [u8; 32] = serde_json::from_value(device["public_key"].clone()).unwrap();
+    let mut alias = public;
+    alias[31] |= 0x80;
+    device["public_key"] = serde_json::json!(alias);
+    fs::write(&snapshot, serde_json::to_vec(&legacy).unwrap()).unwrap();
     server = fixture.start(6);
+    let upgraded: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+    assert_eq!(upgraded["management_storage_version"], 8);
+    assert!(upgraded["secrets"].get("devices").is_none());
+    assert_eq!(
+        upgraded["legacy_server_device_keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(native_profile(&fixture, "alice", "phone") == phone);
+    let params = api::json(
+        &fixture.state(),
+        "GET",
+        &format!("/api/v1/users/{alice}/devices/{phone_id}/profile-parameters"),
+        Value::Null,
+    );
+    assert_eq!(params["device_public_key"], STANDARD.encode(public));
     for client in &mut clients {
         client.establish();
     }
@@ -578,7 +692,7 @@ fn scenario(long_outage: bool) {
                 &fixture.state(),
                 "POST",
                 &format!("/api/v1/users/{user}/devices"),
-                serde_json::json!({"name":name,"gateway":gateway}),
+                serde_json::json!({"name":name,"gateway":gateway,"public_key":new_device_key(&fixture, user, name)}),
             );
         }
     }
@@ -590,16 +704,29 @@ fn scenario(long_outage: bool) {
         ("bob", "laptop"),
     ]
     .into_iter()
-    .map(|(user, device)| exported(&fixture, user, device))
+    .map(|(user, device)| native_profile(&fixture, user, device))
     .collect();
     let mut clients: Vec<_> = configs
         .iter()
         .map(|bytes| Client::from_config(bytes))
         .collect();
     if !long_outage {
-        let (_, device) = ids(&fixture, "alice", "phone");
+        let (user, device) = ids(&fixture, "alice", "phone");
         let screen = fixture.remote(&["device", "show", &device], "", true);
-        assert!(screen.contains(std::str::from_utf8(&configs[0]).unwrap()));
+        assert!(screen.contains(&format!("wgfeel device parameters {device}")));
+        assert!(!screen.contains("PrivateKey"));
+        let saved = fixture.0.join("remote.params");
+        fixture.remote(
+            &["device", "parameters", &device, "--out", path(&saved)],
+            "",
+            true,
+        );
+        let expected = api::get(
+            &fixture.state(),
+            &format!("/api/v1/users/{user}/devices/{device}/profile-parameters"),
+        );
+        assert_eq!(expected.status, 200);
+        assert_eq!(fs::read(saved).unwrap(), expected.body);
     }
     assert_eq!(clients[0].address, clients[2].address);
     assert_eq!(clients[1].address, clients[3].address);
@@ -659,7 +786,7 @@ fn scenario(long_outage: bool) {
     links.connect_only(&[(0, 2)]);
     exchange(&mut clients, 0, 1, 31);
     exchange(&mut clients, 3, 2, 32);
-    // Restart every process from its files. Exported keys and addresses survive.
+    // Restart every process from its files. Local keys and registered addresses still produce the same profile.
     for child in nodes.drain(..) {
         stop(child);
     }
@@ -688,7 +815,7 @@ fn scenario(long_outage: bool) {
     exchange(&mut clients, 3, 2, 42);
     links.connect_only(&[(0, 1), (1, 2), (0, 2)]);
     let management = fixture.start(12);
-    assert_eq!(exported(&fixture, "alice", "phone"), configs[0]);
+    assert_eq!(native_profile(&fixture, "alice", "phone"), configs[0]);
     api::json(
         &fixture.state(),
         "DELETE",

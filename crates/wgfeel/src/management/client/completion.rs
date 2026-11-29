@@ -60,7 +60,7 @@ fn candidates(
     prefix: &str,
     response: Response,
 ) -> Result<Vec<Candidate>, &'static str> {
-    if response.status != 200 || response.is_config {
+    if response.status != 200 {
         return Err("completion unavailable");
     }
     let mut candidates = Vec::new();

@@ -116,7 +116,7 @@ impl Transport {
             && self.acknowledged != generation
         {
             service
-                .acknowledge(self.own.clone(), &self.public, generation)
+                .acknowledge_capabilities(self.own.clone(), &self.public, generation, true)
                 .map_err(|_| "cannot confirm main forwarding generation")?;
             self.acknowledged = generation;
         }

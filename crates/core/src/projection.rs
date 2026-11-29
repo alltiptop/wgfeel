@@ -1,6 +1,6 @@
 use crate::{
-    Action, Config, ControlMode, DevicePublicKey, DomainError, Endpoint, NetworkId, NodeId,
-    TrafficMode,
+    Action, Config, ControlMode, DevicePublicKey, DomainError, Endpoint, Network, NetworkId,
+    NodeId, TrafficMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -70,7 +70,10 @@ impl GatewayAssignment {
             return Err(DomainError::InvalidGatewayAssignment);
         }
         let mut tenant_networks = BTreeSet::new();
-        let mut keys = BTreeSet::from([&service_public_key, &gateway_public_key]);
+        let mut keys = BTreeSet::from([
+            service_public_key.x25519_coordinate(),
+            gateway_public_key.x25519_coordinate(),
+        ]);
         if keys.len() != 2 {
             return Err(DomainError::DuplicateGatewayKey);
         }
@@ -78,7 +81,7 @@ impl GatewayAssignment {
             if !scope.contains(&tenant.network) || !tenant_networks.insert(&tenant.network) {
                 return Err(DomainError::InvalidGatewayAssignment);
             }
-            if !keys.insert(&tenant.public_key) {
+            if !keys.insert(tenant.public_key.x25519_coordinate()) {
                 return Err(DomainError::DuplicateGatewayKey);
             }
         }
@@ -224,7 +227,8 @@ impl ManagementConfig {
         let mut keys: BTreeSet<_> = config
             .networks()
             .iter()
-            .flat_map(|network| network.devices().iter().map(|device| device.public_key()))
+            .flat_map(Network::devices)
+            .map(|device| device.public_key().x25519_coordinate())
             .collect();
         for assignment in &assignments {
             if !recipients.insert(&assignment.recipient) {
@@ -235,7 +239,7 @@ impl ManagementConfig {
                 .chain(std::iter::once(&assignment.gateway_public_key))
                 .chain(assignment.tenants.iter().map(|tenant| &tenant.public_key))
             {
-                if !keys.insert(key) {
+                if !keys.insert(key.x25519_coordinate()) {
                     return Err(DomainError::DuplicateGatewayKey);
                 }
             }
@@ -373,12 +377,13 @@ impl GatewayProjection {
         let device_keys: BTreeSet<_> = config
             .networks()
             .iter()
-            .flat_map(|network| network.devices().iter().map(|device| device.public_key()))
+            .flat_map(Network::devices)
+            .map(|device| device.public_key().x25519_coordinate())
             .collect();
         if std::iter::once(&assignment.service_public_key)
             .chain(std::iter::once(&assignment.gateway_public_key))
             .chain(assignment.tenants.iter().map(|tenant| &tenant.public_key))
-            .any(|key| device_keys.contains(key))
+            .any(|key| device_keys.contains(&key.x25519_coordinate()))
         {
             return Err(DomainError::DuplicateGatewayKey);
         }
@@ -410,7 +415,7 @@ impl GatewayProjection {
             .networks()
             .iter()
             .flat_map(|network| network.devices())
-            .map(|device| device.public_key())
+            .map(|device| device.public_key().x25519_coordinate())
             .collect();
         for node in &mesh {
             if !ids.insert(&node.recipient) {
@@ -420,7 +425,8 @@ impl GatewayProjection {
                 .chain(std::iter::once(&node.gateway_public_key))
                 .chain(node.tenants.iter().map(|tenant| &tenant.public_key))
             {
-                if !keys.insert(key) || device_keys.contains(key) {
+                let coordinate = key.x25519_coordinate();
+                if !keys.insert(coordinate) || device_keys.contains(&coordinate) {
                     return Err(DomainError::DuplicateGatewayKey);
                 }
             }

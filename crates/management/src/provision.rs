@@ -1,18 +1,21 @@
-use super::{AddDevice, ApiError, generated_id, operations::public_key, storage_error};
+use super::{
+    AddDevice, ApiError, ProfileParameters, generated_id,
+    profile::{ProfileFields, ProfilePeer, SplitDns},
+    registration_public_key, storage_error,
+};
 use aws_lc_rs::{
     agreement::{PrivateKey, X25519},
     encoding::{AsBigEndian, Curve25519SeedBin},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    io::Write,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 use wgfeel_core::*;
 use wgfeel_store::{ManagementSecrets, StoredManagement};
 use zeroize::Zeroizing;
 
-fn key() -> Result<(Zeroizing<[u8; 32]>, DevicePublicKey), ApiError> {
+fn tenant_key() -> Result<(Zeroizing<[u8; 32]>, DevicePublicKey), ApiError> {
     let key = PrivateKey::generate(&X25519).map_err(|_| ApiError(503, "key_generation_failed"))?;
     let public = key
         .compute_public_key()
@@ -35,7 +38,7 @@ fn key() -> Result<(Zeroizing<[u8; 32]>, DevicePublicKey), ApiError> {
         )?,
     ))
 }
-fn derive(key: &[u8; 32]) -> Result<DevicePublicKey, ApiError> {
+pub(super) fn derive(key: &[u8; 32]) -> Result<DevicePublicKey, ApiError> {
     let public = PrivateKey::from_private_key(&X25519, key)
         .map_err(|_| ApiError(503, "invalid_private_material"))?
         .compute_public_key()
@@ -64,11 +67,11 @@ fn eligible<'a>(
         })
 }
 pub(super) fn device(
-    document: &ManagementDocument,
-    secrets: &mut ManagementSecrets,
+    state: &StoredManagement,
     user: &str,
     value: AddDevice,
 ) -> Result<(ManagementChange, String), ApiError> {
+    let document = state.document();
     let client = ClientId::new(user)?;
     let owner = document
         .clients()
@@ -116,16 +119,18 @@ pub(super) fn device(
             })
             .map(|node| node.recipient().clone())
     };
-    let (public, private) = match value.public_key {
-        Some(public) => (public_key(&public)?, None),
-        None => {
-            if gateway.is_none() {
-                return Err(ApiError(422, "gateway_required"));
-            }
-            let (private, public) = key()?;
-            (public, Some(DevicePrivateKey::new(*private)?))
-        }
-    };
+    let bytes =
+        super::decode_key(&value.public_key).map_err(|_| ApiError(422, "invalid_public_key"))?;
+    let public =
+        registration_public_key(*bytes).map_err(|_| ApiError(422, "invalid_public_key"))?;
+    if registrations
+        .devices()
+        .iter()
+        .any(|device| device.public_key().x25519_coordinate() == *public.as_bytes())
+        || server_key_reserved(state, &public)?
+    {
+        return Err(ApiError(422, "invalid_public_key"));
+    }
     let addresses = if value.addresses.is_empty() {
         (2..=MAX_DEVICES as u16 + 2)
             .find_map(|host| {
@@ -144,15 +149,10 @@ pub(super) fn device(
         value.addresses
     };
     let hostname = hostname(&value.name, registrations)?;
-    let device = Device::new(device_id.clone(), public, addresses)?
+    let device = Device::new(device_id, public, addresses)?
         .with_gateway(gateway)
         .with_broadcast(value.broadcast)
         .with_hostname(Some(hostname))?;
-    if let Some(private) = private {
-        secrets
-            .insert_device(client.clone(), device_id, private)
-            .map_err(storage_error)?;
-    }
     Ok((
         ManagementChange::AddDevice {
             client,
@@ -162,6 +162,34 @@ pub(super) fn device(
         },
         id,
     ))
+}
+
+// Legacy snapshots may contain alternate encodings. Compare the actual
+// X25519 coordinate while preserving isolation between independent networks.
+pub(super) fn server_key_reserved(
+    state: &StoredManagement,
+    public: &DevicePublicKey,
+) -> Result<bool, ApiError> {
+    let coordinate = public.x25519_coordinate();
+    let matches = |other: &DevicePublicKey| other.x25519_coordinate() == coordinate;
+    let routing = state.document().routing();
+    Ok(state.was_server_device_key(public)
+        || routing
+            .assignments()
+            .iter()
+            .chain(state.retired_gateways())
+            .any(|node| {
+                node.transport_public_keys().into_iter().any(matches)
+                    || node
+                        .tenants()
+                        .iter()
+                        .any(|tenant| matches(tenant.public_key()))
+            })
+        || state
+            .api()
+            .is_some_and(|api| matches(api.admin_public_key()))
+        || matches(&derive(state.node_keys().service().expose_bytes())?)
+        || matches(&derive(state.node_keys().gateway().expose_bytes())?))
 }
 
 fn hostname(name: &str, network: &Network) -> Result<String, ApiError> {
@@ -251,7 +279,7 @@ fn reconcile(
             let public = if let Some(key) = secrets.tenant(node.recipient(), network) {
                 derive(key.expose_bytes())?
             } else {
-                let (key, public) = key()?;
+                let (key, public) = tenant_key()?;
                 secrets
                     .insert_tenant(
                         node.recipient().clone(),
@@ -265,7 +293,7 @@ fn reconcile(
         }
         *node = node.with_scope(scope, tenants)?;
     }
-    // Removing a home Gateway updates future exports. Native clients must
+    // Removing a home Gateway updates public profile parameters. Clients must
     // import that changed endpoint/key; mesh transit failover is independent.
     for network in &mut networks {
         let devices = network
@@ -301,18 +329,13 @@ fn reconcile(
     )?)
 }
 
-pub(super) fn export(
-    state: &StoredManagement,
+pub(super) fn profile_parameters(
+    document: &ManagementDocument,
     user: &str,
     device: &str,
-    network: Option<&str>,
-) -> Result<Vec<u8>, ApiError> {
-    let user = ClientId::new(user)?;
-    let device = DeviceId::new(device)?;
-    let network = network.map(NetworkId::new).transpose()?;
-    let selected = state
-        .document()
-        .select_device(&user, &device, network.as_ref())
+) -> Result<ProfileParameters, ApiError> {
+    let selected = document
+        .select_device(&ClientId::new(user)?, &DeviceId::new(device)?, None)
         .map_err(|error| match error {
             DeviceLookupError::UnknownDevice | DeviceLookupError::InvalidNetwork => {
                 ApiError(404, "not_found")
@@ -320,194 +343,108 @@ pub(super) fn export(
             DeviceLookupError::UnassignedDevice => ApiError(409, "device_unassigned"),
             DeviceLookupError::AmbiguousNetwork => ApiError(500, "invalid_user_context"),
         })?;
-    let key = state
-        .secrets()
-        .device(&user, &device)
-        .ok_or(ApiError(409, "device_key_is_external"))?;
-    if derive(key.expose_bytes())? != *selected.registration.public_key() {
-        return Err(ApiError(503, "device_key_mismatch"));
-    }
     let home = selected
         .registration
         .gateway()
         .ok_or(ApiError(409, "gateway_required"))?;
-    let gateways = || eligible(state.document(), selected.network.id());
+    let gateways = || eligible(document, selected.network.id());
     let (gateway, public) = gateways()
         .find(|(node, _)| node.recipient() == home)
         .ok_or(ApiError(409, "gateway_unavailable"))?;
-    let mut output = Vec::new();
-    writeln!(
-        output,
-        "# User: {} ({})\n# Device: {} ({})",
-        selected.client.name(),
-        selected.client.id().as_str(),
-        selected
-            .device
-            .metadata()
-            .name()
-            .unwrap_or("Unnamed device"),
-        selected.device.id().as_str()
-    )
-    .map_err(|_| ApiError(500, "encoding_failed"))?;
-    output.extend_from_slice(b"[Interface]\nPrivateKey = ");
-    // Fill this field last so growing the export never leaves a copy of the private key.
-    let private_key_field = output.len()..output.len() + 44;
-    output.resize(private_key_field.end, 0);
-    output.extend_from_slice(b"\nAddress = ");
-    for (index, address) in selected.registration.addresses().iter().enumerate() {
-        if index != 0 {
-            output.extend_from_slice(b", ");
-        }
-        write!(
-            output,
-            "{address}/{}",
-            if IpPrefix::internal_v4().contains(*address) {
-                IpPrefix::internal_v4().length()
-            } else {
-                IpPrefix::host(*address).length()
-            }
-        )
-        .map_err(|_| ApiError(500, "encoding_failed"))?;
-    }
-    let dns = if selected
-        .registration
-        .addresses()
-        .iter()
-        .any(IpAddr::is_ipv4)
-    {
+    let routing = document.routing();
+    let policy = routing.egress_policy();
+    let addresses = selected.registration.addresses();
+    let families = |ip: IpAddr| addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4());
+    let internal_dns = if addresses.iter().any(IpAddr::is_ipv4) {
         IpAddr::V4(DNS_IPV4)
     } else {
         IpAddr::V6(DNS_IPV6)
     };
-    output.push(b'\n');
-    let routing = state.document().routing();
-    let policy = routing.egress_policy();
-    let grants = policy.users.iter().find(|u| u.user == user);
-    let families = |ip: IpAddr| {
-        selected
-            .registration
-            .addresses()
-            .iter()
-            .any(|a| a.is_ipv4() == ip.is_ipv4())
-    };
-    let mut zones = std::collections::BTreeMap::new();
-    let mut external = std::collections::BTreeSet::new();
-    let mut default_v4 = false;
-    let mut default_v6 = false;
-    if let Some(grants) = grants {
+    let mut dns = Vec::new();
+    let mut zones = BTreeMap::new();
+    let mut external = BTreeSet::new();
+    if let Some(grants) = policy
+        .users
+        .iter()
+        .find(|u| &u.user == selected.client.id())
+    {
         for grant in &grants.egresses {
-            for &route in &grant.routes {
-                if families(route.network()) {
-                    external.insert(route);
-                    if route.length() == 0 {
-                        default_v4 |= route.network().is_ipv4();
-                        default_v6 |= route.network().is_ipv6();
-                    }
-                }
-            }
+            external.extend(
+                grant
+                    .routes
+                    .iter()
+                    .copied()
+                    .filter(|route| families(route.network())),
+            );
             let servers =
                 policy.dns_servers(grants, grant, routing.config(), Some(selected.registration));
-            let servers = servers
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
             match &grant.dns {
-                EgressDnsSelection::Default {} => writeln!(output, "DNS = {servers}")
-                    .map_err(|_| ApiError(500, "encoding_failed"))?,
+                EgressDnsSelection::Default {} => dns = servers,
                 EgressDnsSelection::Zones {
                     zones: selected_zones,
                 } => {
                     for zone in selected_zones {
-                        zones.insert(zone.as_str(), servers.clone());
+                        zones.insert(
+                            zone.as_str(),
+                            SplitDns {
+                                zone: zone.clone(),
+                                servers: servers.clone(),
+                            },
+                        );
                     }
                 }
                 EgressDnsSelection::None {} => (),
             }
         }
     }
-    writeln!(output, "# Split DNS: {DNS_ZONE} via {dns}")
-        .map_err(|_| ApiError(500, "encoding_failed"))?;
-    for (zone, servers) in zones {
-        writeln!(output, "# Split DNS: {zone} via {servers}")
-            .map_err(|_| ApiError(500, "encoding_failed"))?;
-    }
-    if families(IpAddr::V6(DNS_IPV6)) && default_v4 && !default_v6 {
-        output.extend_from_slice(b"# IPv6 internet traffic remains outside the tunnel.\n");
-    }
-    if let Some(hostname) = selected.registration.hostname() {
-        writeln!(output, "# available at {hostname}.{DNS_ZONE}")
-            .map_err(|_| ApiError(500, "encoding_failed"))?;
-    }
-    output.extend_from_slice(b"MTU = 1280\n");
-    write_peer(&mut output, gateway, public).map_err(|_| ApiError(500, "encoding_failed"))?;
-    let source = Endpoint::new(selected.network.id().clone(), device);
-    let mut custom = std::collections::BTreeSet::new();
-    for address in selected
+    let source = Endpoint::new(selected.network.id().clone(), selected.device.id().clone());
+    let custom: BTreeSet<_> = selected
         .network
         .devices()
         .iter()
         .flat_map(Device::addresses)
         .copied()
         .chain(routing.config().granted_host_addresses(&source))
-    {
-        let prefix = IpPrefix::host(address);
-        if families(address) && !prefix.internal() {
-            custom.insert(prefix);
-        }
-    }
-    let mut emitted = std::collections::BTreeSet::new();
-    output.extend_from_slice(b"AllowedIPs = ");
-    for prefix in [IpPrefix::internal_v4(), IpPrefix::internal_v6()]
+        .filter(|address| families(*address))
+        .map(IpPrefix::host)
+        .filter(|p| !p.internal())
+        .collect();
+    let mut emitted = BTreeSet::new();
+    let allowed = [IpPrefix::internal_v4(), IpPrefix::internal_v6()]
         .into_iter()
         .filter(|p| families(p.network()))
         .chain(custom)
         .chain(external)
-    {
-        if emitted.insert(prefix) {
-            if emitted.len() > 1 {
-                output.extend_from_slice(b", ");
-            }
-            write!(output, "{prefix}").map_err(|_| ApiError(500, "encoding_failed"))?;
-        }
-    }
-    output.extend_from_slice(b"\nPersistentKeepalive = 25\n");
-    for (node, public) in gateways().filter(|(node, _)| node.recipient() != home) {
-        write_peer(&mut output, node, public).map_err(|_| ApiError(500, "encoding_failed"))?;
-    }
-    STANDARD
-        .encode_slice(key.expose_bytes(), &mut output[private_key_field])
-        .map_err(|_| ApiError(500, "encoding_failed"))?;
-    Ok(output)
-}
-
-fn write_peer(
-    output: &mut Vec<u8>,
-    node: &GatewayAssignment,
-    public: &DevicePublicKey,
-) -> std::io::Result<()> {
-    let id = node.recipient().as_str();
-    match node.hostname().filter(|name| *name != id) {
-        Some(name) => writeln!(output, "\n# Node: {name} ({id})")?,
-        None => writeln!(output, "\n# Node: {id}")?,
-    }
-    writeln!(output, "[Peer]")?;
-    writeln!(output, "PublicKey = {}", STANDARD.encode(public.as_bytes()))?;
-    for (ipv4, family) in [(true, "IPv4"), (false, "IPv6")] {
-        let endpoints = node.endpoints().iter().filter(|ep| ep.is_ipv4() == ipv4);
-        for (index, endpoint) in endpoints.enumerate() {
-            if index == 0 {
-                writeln!(output, "# {family}")?;
-            }
-            let prefix = if Some(*endpoint) == node.endpoint() {
-                ""
-            } else {
-                "# "
-            };
-            writeln!(output, "{prefix}Endpoint = {endpoint}")?;
-        }
-    }
-    Ok(())
+        .filter(|p| emitted.insert(*p))
+        .collect();
+    let peer = |node: &GatewayAssignment, public: &DevicePublicKey, allowed_ips| ProfilePeer {
+        node_id: node.recipient().clone(),
+        hostname: node.hostname().map(str::to_owned),
+        public_key: public.clone(),
+        endpoints: node.endpoints().to_vec(),
+        allowed_ips,
+    };
+    let peers = std::iter::once(peer(gateway, public, allowed))
+        .chain(
+            gateways()
+                .filter(|(node, _)| node.recipient() != home)
+                .map(|(node, public)| peer(node, public, vec![])),
+        )
+        .collect();
+    Ok(ProfileParameters(ProfileFields {
+        revision: routing.generation(),
+        user_id: selected.client.id().clone(),
+        network_id: selected.network.id().clone(),
+        device_id: selected.device.id().clone(),
+        device_public_key: registration_public_key(*selected.registration.public_key().as_bytes())?,
+        addresses: addresses.to_vec(),
+        hostname: selected.registration.hostname().map(str::to_owned),
+        mtu: 1280,
+        dns,
+        internal_dns,
+        split_dns: zones.into_values().collect(),
+        peers,
+    }))
 }
 
 #[cfg(test)]

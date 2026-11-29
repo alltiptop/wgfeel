@@ -12,6 +12,48 @@ fn key(byte: u8) -> DevicePublicKey {
 fn endpoint(network: &str, device: &str) -> Endpoint {
     Endpoint::new(net(network), DeviceId::new(device).unwrap())
 }
+
+#[test]
+fn pair_membership_requires_usable_transport_and_cannot_follow_a_deleted_or_foreign_device() {
+    let first = DeviceId::new("first").unwrap();
+    let second = DeviceId::new("second").unwrap();
+    let a = Device::new(first.clone(), key(41), vec!["10.203.0.2".parse().unwrap()]).unwrap();
+    let devices = |ip: &str| {
+        vec![
+            a.clone(),
+            Device::new(second.clone(), key(42), vec![ip.parse().unwrap()]).unwrap(),
+        ]
+    };
+    let pairs = || vec![[first.clone(), second.clone()]];
+    for invalid in ["fd30::1", "169.254.1.1"] {
+        assert!(
+            Network::new(net("alpha"), devices(invalid))
+                .unwrap()
+                .with_device_pairs(pairs())
+                .is_err()
+        );
+    }
+    let alpha = Network::new(net("alpha"), devices("10.203.0.3"))
+        .unwrap()
+        .with_private_lan(true)
+        .with_device_pairs(pairs())
+        .unwrap();
+    let beta = Network::new(net("beta"), devices("10.203.0.3"))
+        .unwrap()
+        .with_private_lan(true);
+    let config = Config::new(
+        5,
+        vec![alpha.clone(), beta],
+        Policy::new(vec![], vec![], vec![]),
+    )
+    .unwrap();
+    let by_wire = Config::from_json(&config.to_json().unwrap()).unwrap();
+    assert!(by_wire.pair_permitted(&endpoint("alpha", "second"), &endpoint("alpha", "first")));
+    assert!(!by_wire.pair_permitted(&endpoint("alpha", "first"), &endpoint("beta", "second")));
+    assert!(!by_wire.pair_permitted(&endpoint("beta", "first"), &endpoint("beta", "second")));
+    let removed = alpha.with_devices(vec![a]).unwrap();
+    assert!(removed.device_pairs().is_empty() && removed.requires_device_pair_support());
+}
 fn config(private: bool, suspended: bool, deny: bool) -> ManagementConfig {
     let networks = ["alice", "bob"]
         .into_iter()

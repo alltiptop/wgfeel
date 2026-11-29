@@ -25,11 +25,19 @@ fn models_with_policy(
     generation: u64,
     policy: wgfeel_core::EgressPolicy,
 ) -> Vec<Mesh> {
+    models_with_pairs(mode, generation, policy, false)
+}
+fn models_with_pairs(
+    mode: wgfeel_core::TrafficMode,
+    generation: u64,
+    policy: wgfeel_core::EgressPolicy,
+    paired: bool,
+) -> Vec<Mesh> {
     let networks = ["alice", "bob"]
         .iter()
         .enumerate()
         .map(|(index, name)| {
-            Network::new(
+            let network = Network::new(
                 net(name),
                 vec![
                     Device::new(
@@ -49,7 +57,17 @@ fn models_with_policy(
                 ],
             )
             .unwrap()
-            .with_private_lan(true)
+            .with_private_lan(true);
+            if paired && *name == "alice" {
+                network
+                    .with_device_pairs(vec![[
+                        DeviceId::new("phone").unwrap(),
+                        DeviceId::new("laptop").unwrap(),
+                    ]])
+                    .unwrap()
+            } else {
+                network
+            }
         })
         .collect();
     let nodes = ["a", "b", "c"]
@@ -631,6 +649,66 @@ fn fragments_with_different_remaining_hops_reassemble_only_inside_their_revision
         matches!(&target.receive(&from, addr, last(10).as_bytes(), now)[..],
         [Action::Deliver { packet, .. }] if packet.as_bytes() == data)
     );
+}
+
+#[test]
+fn pair_label_survives_transit_and_requires_permission_on_the_applied_revision() {
+    let sparse = [[true, true, false], [true, true, true], [false, true, true]];
+    let mode = wgfeel_core::TrafficMode::Relay;
+    let mut nodes = models_with_pairs(mode, 10, Default::default(), true);
+    advance(&mut nodes, &sparse, 0, 6500);
+    let now = Duration::from_millis(6500);
+    let endpoints = Traffic {
+        source: ep("alice", "phone"),
+        destination: ep("alice", "laptop"),
+    };
+    let mut wire = vec![0; 1024];
+    wire[0] = 4;
+    let frames = nodes[0].transmit_scoped(
+        &net("alice"),
+        &id("c"),
+        &wire,
+        Some(MeshTraffic::Pair(endpoints.clone())),
+        now,
+    );
+    let [Action::Send { node, packet }] = &frames[..] else {
+        panic!("pair needs an authenticated mesh hop");
+    };
+    assert_eq!(*node, id("b"));
+    let (revision, kind, _) = decode(packet.as_bytes()).unwrap();
+    assert_eq!((revision, kind), (10, 8));
+    let first_hop = |relay: &mut Mesh| {
+        relay.receive(
+            &id("a"),
+            "127.0.0.1:10000".parse().unwrap(),
+            packet.as_bytes(),
+            now,
+        )
+    };
+    let forwarded = first_hop(&mut nodes[1]);
+    let [
+        Action::Send {
+            node,
+            packet: delivered,
+        },
+    ] = &forwarded[..]
+    else {
+        panic!("expected approved transit");
+    };
+    assert_eq!(*node, id("c"));
+    assert!(
+        matches!(&nodes[2].receive(&id("b"),"127.0.0.1:10001".parse().unwrap(),delivered.as_bytes(),now)[..],
+        [Action::Deliver { traffic: Some(MeshTraffic::Pair(label)), packet, .. }] if label == &endpoints && packet.as_bytes() == wire)
+    );
+
+    // Even a matching revision with ordinary bidirectional access must reject
+    // the pair at the intermediate node when the pair is missing there.
+    let mut unpaired = models_with_pairs(mode, 10, Default::default(), false);
+    advance(&mut unpaired, &sparse, 0, 6500);
+    assert!(first_hop(&mut unpaired[1]).is_empty());
+    let mut updated = models_with_pairs(mode, 11, Default::default(), true);
+    advance(&mut updated, &sparse, 0, 6500);
+    assert!(first_hop(&mut updated[1]).is_empty());
 }
 
 #[test]

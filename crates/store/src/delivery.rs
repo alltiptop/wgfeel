@@ -49,7 +49,7 @@ impl GatewayDelivery {
         #[serde(deny_unknown_fields)]
         struct Raw<'a> {
             delivery_version: u32,
-            #[serde(default, deserialize_with = "crate::egresses::present")]
+            #[serde(default, deserialize_with = "crate::present")]
             egress_private_keys: Option<crate::LocalEgressSecrets>,
             #[serde(borrow)]
             projection: &'a RawValue,

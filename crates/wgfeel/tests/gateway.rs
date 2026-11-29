@@ -33,33 +33,14 @@ use wgfeel_core::{
     TenantPrivateKey,
 };
 use wgfeel_store::{LocalTenants, Store, StoreError};
-use wgfeel_test_support::{CapturedOutput, ManagedChild, ProcessLimits, ProcessSpec};
+use wgfeel_test_support::{
+    CapturedOutput, ManagedChild, ProcessLimits, ProcessSpec, TestDirectory,
+};
 
 const WAIT: Duration = Duration::from_secs(5);
 const CAPTURE: usize = 16 * 1024;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wgfeel-runtime-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
-    }
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 fn seed(value: u8) -> [u8; 32] {
     let mut bytes = [61; 32];
     bytes[13] = value;
@@ -78,11 +59,14 @@ fn endpoint(net: &str, device: &str) -> Endpoint {
     Endpoint::new(network(net), DeviceId::new(device).unwrap())
 }
 
-fn populated() -> Directory {
+fn populated() -> TestDirectory {
     populated_with_dns(false)
 }
-fn populated_with_dns(dns: bool) -> Directory {
-    let directory = Directory::new();
+fn populated_with_dns(dns: bool) -> TestDirectory {
+    populate(dns, |net| net)
+}
+fn populate(dns: bool, configure: impl Fn(Network) -> Network) -> TestDirectory {
+    let directory = TestDirectory::create();
     let mut local = vec![];
     let networks = [("alpha", 1), ("beta", 2)]
         .into_iter()
@@ -124,6 +108,7 @@ fn populated_with_dns(dns: bool) -> Directory {
             )
             .unwrap()
         })
+        .map(configure)
         .collect();
     let config = Config::new(
         71,
@@ -175,6 +160,8 @@ fn populated_with_dns(dns: bool) -> Directory {
 mod capacity;
 #[path = "support/dns.rs"]
 mod dns;
+#[path = "support/native_pair.rs"]
+mod native_pair;
 
 struct Runtime {
     child: ManagedChild,

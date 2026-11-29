@@ -5,7 +5,6 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
     fs::File,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
@@ -212,29 +211,9 @@ struct WriteProfile<'a> {
 struct SecretBytes(Zeroizing<[u8; 32]>);
 impl<'de> Deserialize<'de> for SecretBytes {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SecretVisitor;
-        impl<'de> serde::de::Visitor<'de> for SecretVisitor {
-            type Value = SecretBytes;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("32 secret bytes")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut bytes = Zeroizing::new([0u8; 32]);
-                for byte in bytes.iter_mut() {
-                    *byte = sequence
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::custom("invalid secret length"))?;
-                }
-                if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::custom("invalid secret length"));
-                }
-                Ok(SecretBytes(bytes))
-            }
-        }
-        deserializer.deserialize_seq(SecretVisitor)
+        let mut bytes = Zeroizing::new([0; 32]);
+        <[u8; 32]>::deserialize_in_place(deserializer, &mut bytes)?;
+        Ok(Self(bytes))
     }
 }
 
@@ -246,40 +225,20 @@ mod tests {
         io::Write,
         os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
         path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
     };
+    use wgfeel_test_support::TestDirectory;
 
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    struct Directory(PathBuf);
-    impl Directory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "wgfeel-profile-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            Self(path)
-        }
-        fn file(&self) -> PathBuf {
-            self.0.join("admin.profile")
-        }
-        fn write(&self, text: &str) {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(self.file())
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
-        }
-    }
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn write_profile(directory: &TestDirectory, text: &str) -> PathBuf {
+        let path = directory.path().join("admin.profile");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        path
     }
     fn bytes(value: u8, count: usize) -> String {
         format!(
@@ -299,9 +258,9 @@ mod tests {
     }
     #[test]
     fn hand_authored_private_profile_loads_exact_identity_endpoint_and_credentials() {
-        let directory = Directory::new();
-        directory.write(&valid());
-        let profile = Profile::load(&directory.file()).expect("valid private profile rejected");
+        let directory = TestDirectory::create();
+        let path = write_profile(&directory, &valid());
+        let profile = Profile::load(&path).expect("valid private profile rejected");
         assert_eq!(profile.management_id().as_str(), "management");
         assert_eq!(profile.endpoint(), "203.0.113.7:51820".parse().unwrap());
         assert_eq!(profile.server_public_key().as_bytes(), &[11; 32]);
@@ -340,10 +299,10 @@ mod tests {
             inputs.push(original.replacen("{", &format!("{{{field},"), 1));
         }
         for input in inputs {
-            let directory = Directory::new();
-            directory.write(&input);
+            let directory = TestDirectory::create();
+            let path = write_profile(&directory, &input);
             assert!(
-                Profile::load(&directory.file()).is_err(),
+                Profile::load(&path).is_err(),
                 "invalid private profile accepted"
             );
         }
@@ -359,56 +318,57 @@ mod tests {
             "[ff02::1]:51820",
             "[::ffff:192.0.2.1]:51820",
         ] {
-            let directory = Directory::new();
-            directory.write(&valid().replace("203.0.113.7:51820", address));
-            assert!(Profile::load(&directory.file()).is_err());
+            let directory = TestDirectory::create();
+            let path = write_profile(&directory, &valid().replace("203.0.113.7:51820", address));
+            assert!(Profile::load(&path).is_err());
         }
     }
     #[test]
     fn exact_byte_bound_accepts_whitespace_but_one_extra_byte_is_rejected() {
         let mut text = valid();
         text.extend(std::iter::repeat_n(' ', MAX_PROFILE_BYTES - text.len()));
-        let directory = Directory::new();
-        directory.write(&text);
-        assert!(Profile::load(&directory.file()).is_ok());
-        let other = Directory::new();
+        let directory = TestDirectory::create();
+        let path = write_profile(&directory, &text);
+        assert!(Profile::load(&path).is_ok());
+        let other = TestDirectory::create();
         text.push(' ');
-        other.write(&text);
-        assert!(Profile::load(&other.file()).is_err());
+        let oversized = write_profile(&other, &text);
+        assert!(Profile::load(&oversized).is_err());
     }
     #[test]
     fn unsafe_file_modes_links_and_ancestors_are_rejected_without_changes() {
-        let directory = Directory::new();
-        directory.write(&valid());
-        let original = fs::read(directory.file()).unwrap();
-        fs::set_permissions(directory.file(), fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Profile::load(&directory.file()).is_err());
-        fs::set_permissions(directory.file(), fs::Permissions::from_mode(0o600)).unwrap();
-        let alias = directory.0.join("alias");
-        symlink(directory.file(), &alias).unwrap();
+        let directory = TestDirectory::create();
+        let path = write_profile(&directory, &valid());
+        let original = fs::read(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Profile::load(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = directory.path().join("alias");
+        symlink(&path, &alias).unwrap();
         assert!(Profile::load(&alias).is_err());
-        let hard = directory.0.join("hard");
-        fs::hard_link(directory.file(), &hard).unwrap();
+        let hard = directory.path().join("hard");
+        fs::hard_link(&path, &hard).unwrap();
         assert!(Profile::load(&hard).is_err());
         fs::remove_file(hard).unwrap();
-        let nested = directory.0.join("private");
+        let nested = directory.path().join("private");
         fs::create_dir(&nested).unwrap();
         fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::rename(directory.file(), nested.join("admin.profile")).unwrap();
-        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o770)).unwrap();
+        fs::rename(path, nested.join("admin.profile")).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o770)).unwrap();
         assert!(Profile::load(&nested.join("admin.profile")).is_err());
         assert!(fs::read(nested.join("admin.profile")).unwrap() == original);
     }
     #[test]
     fn nonregular_profile_is_rejected_without_blocking_or_removal() {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
+        let path = directory.path().join("admin.profile");
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
-            directory.file(),
+            &path,
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
         )
         .unwrap();
-        assert!(Profile::load(&directory.file()).is_err());
-        assert!(fs::symlink_metadata(directory.file()).is_ok());
+        assert!(Profile::load(&path).is_err());
+        assert!(fs::symlink_metadata(path).is_ok());
     }
 }

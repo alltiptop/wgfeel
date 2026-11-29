@@ -121,7 +121,10 @@ impl Fixture {
         (child, ready["listen"].as_str().unwrap().parse().unwrap())
     }
     fn join_child(&self, id: &str, endpoint: std::net::SocketAddr) {
-        let invitation = enrollment::invitation(self);
+        self.join_child_mode(id, endpoint, None)
+    }
+    fn join_child_mode(&self, id: &str, endpoint: std::net::SocketAddr, mode: Option<&str>) {
+        let invitation = enrollment::invitation_mode(self, mode);
         let result = spawn(vec![
             "join".into(),
             invitation.encode().unwrap().as_str().into(),
@@ -222,6 +225,66 @@ fn stop(child: ManagedChild) {
 }
 
 #[test]
+fn main_and_child_local_sockets_preserve_their_framing_policies() {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let fixture = Fixture::new();
+    fixture.initialize();
+    let main = fixture.start(1);
+    let (child, _) = fixture.start_child("child");
+    let mut stalled = vec![];
+    for (state, target, rejects_with_status) in [
+        (fixture.state(), "/api/v1/users", true),
+        (fixture.0.join("child"), "/internal/v1/join", false),
+    ] {
+        let connect = || {
+            let stream = UnixStream::connect(state.join("api.sock")).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            stream
+        };
+        let mut partial = connect();
+        partial.write_all(b"GET / HTTP/1.1\r\nHost: ").unwrap();
+        stalled.push(partial);
+
+        // The header fits the protocol limit and spans multiple socket reads.
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: local\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(5000)
+        );
+        assert_eq!(api::unix_bytes(&state, request.as_bytes()).status, 200);
+
+        let mut invalid = connect();
+        invalid.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut bytes = vec![];
+        invalid.read_to_end(&mut bytes).unwrap();
+        if rejects_with_status {
+            let error = wgfeel_protocol::http::decode_response(&bytes)
+                .unwrap()
+                .unwrap();
+            assert_eq!(error.status, 400);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&error.body).unwrap()["error"],
+                "invalid_http"
+            );
+        } else {
+            assert!(bytes.is_empty());
+        }
+    }
+    for mut partial in stalled {
+        assert_eq!(
+            partial.read(&mut [0]).unwrap(),
+            0,
+            "partial request must expire"
+        );
+    }
+    stop(child);
+    stop(main);
+}
+
+#[test]
 fn remote_commands_share_durable_authority_across_restart_and_require_bearer() {
     for traffic in ["relay", "off"] {
         let fixture = Fixture::new();
@@ -249,11 +312,19 @@ fn remote_commands_share_durable_authority_across_restart_and_require_bearer() {
     fixture.join_child("gateway1", endpoint);
     assert!(
         fixture
-            .remote(&["user", "add", "Alice"], "Alice’s phone\n0\n", true)
+            .remote(&["user", "add", "Alice"], "", true)
             .contains("User added: Alice")
     );
     let users = api::json(&fixture.state(), "GET", "/api/v1/users", Value::Null);
     let user = users["users"][0]["id"].as_str().unwrap();
+    assert_eq!(users["users"][0]["devices"], serde_json::json!([]));
+    api::json(
+        &fixture.state(),
+        "POST",
+        &format!("/api/v1/users/{user}/devices"),
+        serde_json::json!({"name":"Alice’s phone", "public_key":STANDARD.encode(wgfeel_test_support::fixture_public(&[54;32]).as_bytes())}),
+    );
+    let users = api::json(&fixture.state(), "GET", "/api/v1/users", Value::Null);
     let device = users["users"][0]["devices"][0]["id"].as_str().unwrap();
     assert_eq!(
         fixture.remote(&["_complete", "2", "--", "user", "show", user], "", true),
@@ -299,7 +370,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert_eq!(output.stdout, format!("{device}\n").as_bytes());
     let before = fixture.remote(&["device", "show", device], "", true);
     assert!(before.contains("Alice’s phone:"));
-    assert!(before.contains("[Interface]"));
+    assert!(before.contains(&format!("wgfeel device parameters {device}")));
+    assert!(!before.contains("PrivateKey"));
     stop(child);
     let child = fixture.start(4);
     assert_eq!(

@@ -1,7 +1,8 @@
 //! Packet validation and same-family rewriting. Quotes in ICMP errors can end
 //! after eight transport bytes; those carry the tuple even when the original
 //! transport checksum cannot be recomputed.
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use smoltcp::wire::{Ipv4Packet, Ipv6Packet, checksum};
+use std::net::IpAddr;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Protocol {
@@ -65,27 +66,32 @@ impl Header {
     fn parse(bytes: &[u8], quote: bool) -> Option<Self> {
         let header = match bytes.first()? >> 4 {
             4 => {
-                let ip = bytes.get(..20)?;
-                if ip[0] != 0x45 || word(ip, 6) & !0x4000 != 0 || finish(sum(ip)) != 0 {
+                // An ICMP quote may contain only the fixed header and eight payload bytes.
+                let header = bytes.get(..20)?;
+                if header[0] != 0x45
+                    || word(header, 6) & !0x4000 != 0
+                    || checksum::data(header) != u16::MAX
+                {
                     return None;
                 }
+                let ip = Ipv4Packet::new_unchecked(header);
                 Self {
-                    src: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&ip[12..16]).ok()?)),
-                    dst: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&ip[16..20]).ok()?)),
-                    len: usize::from(word(ip, 2)),
+                    src: ip.src_addr().into(),
+                    dst: ip.dst_addr().into(),
+                    len: usize::from(ip.total_len()),
                     offset: 20,
-                    proto: ip[9],
-                    df: word(ip, 6) == 0x4000,
+                    proto: ip.next_header().into(),
+                    df: ip.dont_frag(),
                 }
             }
             6 => {
-                let ip = bytes.get(..40)?;
+                let ip = Ipv6Packet::new_unchecked(bytes.get(..40)?);
                 Self {
-                    src: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&ip[8..24]).ok()?)),
-                    dst: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&ip[24..40]).ok()?)),
-                    len: usize::from(word(ip, 4)) + 40,
+                    src: ip.src_addr().into(),
+                    dst: ip.dst_addr().into(),
+                    len: usize::from(ip.payload_len()) + 40,
                     offset: 40,
-                    proto: ip[6],
+                    proto: ip.next_header().into(),
                     df: true,
                 }
             }
@@ -103,16 +109,18 @@ impl Header {
     fn hop_offset(self) -> usize {
         if self.src.is_ipv4() { 8 } else { 7 }
     }
-    fn pseudo(self, payload_len: usize) -> u32 {
+    fn transport_checksum(self, payload: &[u8]) -> u16 {
+        let data = checksum::data(payload);
         if self.proto == 1 {
-            return 0;
+            return !data;
         }
-        let addresses = match (self.src, self.dst) {
-            (IpAddr::V4(s), IpAddr::V4(d)) => sum(&s.octets()) + sum(&d.octets()),
-            (IpAddr::V6(s), IpAddr::V6(d)) => sum(&s.octets()) + sum(&d.octets()),
-            _ => unreachable!("a parsed IP header has one family"),
-        };
-        addresses + u32::from(self.proto) + payload_len as u32
+        let pseudo = checksum::pseudo_header(
+            &self.src.into(),
+            &self.dst.into(),
+            self.proto.into(),
+            payload.len() as u32,
+        );
+        !checksum::combine(&[pseudo, data])
     }
     fn checksum_offset(self) -> usize {
         match self.proto {
@@ -123,15 +131,13 @@ impl Header {
     }
     fn repaired(self, bytes: &mut [u8], absent_udp: bool) {
         if self.src.is_ipv4() {
-            set_word(bytes, 10, 0);
-            let c = finish(sum(&bytes[..20]));
-            set_word(bytes, 10, c);
+            Ipv4Packet::new_unchecked(&mut *bytes).fill_checksum();
         }
         let off = self.checksum_offset();
         let payload = &mut bytes[self.offset..];
         set_word(payload, off, 0);
         if !absent_udp {
-            let mut c = finish(self.pseudo(payload.len()) + sum(payload));
+            let mut c = self.transport_checksum(payload);
             if self.proto == 17 && c == 0 {
                 c = u16::MAX;
             }
@@ -156,7 +162,6 @@ impl Header {
         }
     }
 }
-use crate::framing::{finish, sum};
 
 // Validate option lengths before allowing a segment to affect connection state.
 // A validated MSS value may occur at an odd byte offset.
@@ -300,7 +305,7 @@ impl Packet {
         };
         if complete
             && !(ip.proto == 17 && ip.src.is_ipv4() && word(payload, 6) == 0)
-            && finish(ip.pseudo(length) + sum(payload)) != 0
+            && ip.transport_checksum(payload) != 0
         {
             return None;
         }
@@ -362,32 +367,33 @@ impl Packet {
         };
         let adr_len = if ip.src.is_ipv4() { 4 } else { 16 };
         let port_offset = quoted.port_offset(!outbound);
-        let checksum = ip.offset + ip.checksum_offset();
-        let mut delta = u32::from(!word(inner, port_offset)) + u32::from(port);
+        let checksum_offset = ip.offset + ip.checksum_offset();
+        let mut delta = checksum::combine(&[!word(inner, port_offset), port]);
         if ip.proto != 1 {
             for old in inner[adr_offset..adr_offset + adr_len].as_chunks::<2>().0 {
-                delta += u32::from(!u16::from_be_bytes(*old));
+                delta = checksum::combine(&[delta, !u16::from_be_bytes(*old)]);
             }
         }
         ip.replace_address(inner, !outbound, addr);
         if ip.proto != 1 {
-            delta += sum(&inner[adr_offset..adr_offset + adr_len]);
+            delta = checksum::combine(&[
+                delta,
+                checksum::data(&inner[adr_offset..adr_offset + adr_len]),
+            ]);
         }
         set_word(inner, port_offset, port);
-        if checksum + 2 <= inner.len() {
-            let old = word(inner, checksum);
+        if checksum_offset + 2 <= inner.len() {
+            let old = word(inner, checksum_offset);
             if !(ip.proto == 17 && old == 0) {
-                let mut c = finish(u32::from(!old) + delta);
+                let mut c = !checksum::combine(&[!old, delta]);
                 if ip.proto == 17 && c == 0 {
                     c = u16::MAX;
                 }
-                set_word(inner, checksum, c);
+                set_word(inner, checksum_offset, c);
             }
         }
         if ip.src.is_ipv4() {
-            set_word(inner, 10, 0);
-            let check = finish(sum(&inner[..20]));
-            set_word(inner, 10, check);
+            Ipv4Packet::new_unchecked(inner).fill_checksum();
         }
         let mut outer = self.ip;
         outer.replace_address(&mut out, outbound, addr);

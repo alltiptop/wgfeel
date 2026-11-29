@@ -3,6 +3,7 @@
 use crate::{
     DevicePublicKey, DomainError, EgressId, canonical_public_key, validate_node_endpoints,
 };
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -18,10 +19,7 @@ pub const MAX_DNS_SERVERS_PER_EGRESS: usize = 4;
 /// Canonical CIDR. The network address is masked even for input with host bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, schemars::JsonSchema)]
 #[schemars(with = "String")]
-pub struct IpPrefix {
-    network: IpAddr,
-    length: u8,
-}
+pub struct IpPrefix(IpNet);
 impl FromStr for IpPrefix {
     type Err = DomainError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -36,54 +34,35 @@ impl FromStr for IpPrefix {
 }
 impl IpPrefix {
     pub fn new(ip: IpAddr, length: u8) -> Result<Self, DomainError> {
-        let network = match ip {
-            IpAddr::V4(ip) if length <= 32 => IpAddr::V4(Ipv4Addr::from_bits(
-                ip.to_bits() & u32::MAX.checked_shl(32 - u32::from(length)).unwrap_or(0),
-            )),
-            IpAddr::V6(ip) if length <= 128 => IpAddr::V6(Ipv6Addr::from_bits(
-                ip.to_bits() & u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0),
-            )),
-            _ => return Err(DomainError::InvalidAddress),
-        };
-        Ok(Self { network, length })
+        let net = IpNet::new(ip, length).map_err(|_| DomainError::InvalidAddress)?;
+        Ok(Self(net.trunc()))
     }
     pub fn network(self) -> IpAddr {
-        self.network
+        self.0.addr()
     }
     pub fn length(self) -> u8 {
-        self.length
+        self.0.prefix_len()
     }
     pub fn contains(self, ip: IpAddr) -> bool {
-        match (self.network, ip) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                (a.to_bits() ^ b.to_bits()).leading_zeros() >= u32::from(self.length)
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                (a.to_bits() ^ b.to_bits()).leading_zeros() >= u32::from(self.length)
-            }
-            _ => false,
-        }
+        self.0.contains(&ip)
     }
     pub fn covers(self, other: Self) -> bool {
-        self.length <= other.length && self.contains(other.network)
+        self.0.contains(&other.0)
     }
     pub fn host(ip: IpAddr) -> Self {
-        Self {
-            network: ip,
-            length: if ip.is_ipv4() { 32 } else { 128 },
-        }
+        Self(ip.into())
     }
     pub fn internal_v4() -> Self {
-        Self {
-            network: IpAddr::V4(Ipv4Addr::new(10, 203, 0, 0)),
-            length: 16,
-        }
+        Self(IpNet::new_assert(
+            IpAddr::V4(Ipv4Addr::new(10, 203, 0, 0)),
+            16,
+        ))
     }
     pub fn internal_v6() -> Self {
-        Self {
-            network: IpAddr::V6(Ipv6Addr::new(0xfd77, 0x77, 0, 0, 0, 0, 0, 0)),
-            length: 64,
-        }
+        Self(IpNet::new_assert(
+            IpAddr::V6(Ipv6Addr::new(0xfd77, 0x77, 0, 0, 0, 0, 0, 0)),
+            64,
+        ))
     }
     pub fn internal(self) -> bool {
         Self::internal_v4().covers(self) || Self::internal_v6().covers(self)
@@ -91,7 +70,7 @@ impl IpPrefix {
 }
 impl fmt::Display for IpPrefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.network, self.length)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
@@ -338,6 +317,7 @@ mod tests {
         for (input, network) in [
             ("203.0.113.7/0", "0.0.0.0/0"),
             ("203.0.113.7/31", "203.0.113.6/31"),
+            ("203.0.113.7/00031", "203.0.113.6/31"),
             ("203.0.113.7/32", "203.0.113.7/32"),
             ("fd01::1/0", "::/0"),
             ("fd01::1234/117", "fd01::1000/117"),
@@ -349,5 +329,8 @@ mod tests {
         for invalid in ["::/129", "0.0.0.0/33", "fd00::1/+64", "10.0.0.1"] {
             assert!(serde_json::from_value::<IpPrefix>(invalid.into()).is_err());
         }
+        let ordered = ["10.0.0.0/8", "10.0.0.0/24", "10.128.0.0/9", "::/0"]
+            .map(|value| value.parse::<IpPrefix>().unwrap());
+        assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

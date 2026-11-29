@@ -18,6 +18,7 @@ struct RawNetwork {
     broadcast: bool,
     id: String,
     devices: Vec<RawDevice>,
+    device_pairs: Option<Vec<[DeviceId; 2]>>,
     #[serde(default)]
     private_lan: bool,
     #[serde(default)]
@@ -122,12 +123,14 @@ impl Config {
                         })
                     })
                     .collect::<Result<_, _>>()?;
-                Network::new(NetworkId::new(&n.id)?, devices).map(|network| {
-                    network
-                        .with_broadcast(n.broadcast)
-                        .with_private_lan(n.private_lan)
-                        .with_suspended(n.suspended)
-                })
+                let network = Network::new(NetworkId::new(&n.id)?, devices)?
+                    .with_broadcast(n.broadcast)
+                    .with_private_lan(n.private_lan)
+                    .with_suspended(n.suspended);
+                match n.device_pairs {
+                    Some(pairs) => network.with_device_pairs(pairs),
+                    None => Ok(network),
+                }
             })
             .collect::<Result<_, _>>()?;
         let global = raw

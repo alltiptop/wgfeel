@@ -3,9 +3,8 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::SocketAddr,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+    os::unix::fs::{OpenOptionsExt, symlink},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use wgfeel_core::{
@@ -20,28 +19,8 @@ use wgfeel_store::{
 use wgfeel_test_support::{ManagedChild, ProcessLimits, ProcessSpec};
 
 const WAIT: Duration = Duration::from_secs(5);
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wgfeel-management-api-store-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
-    }
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use wgfeel_test_support::TestDirectory;
+
 fn node(id: &str) -> NodeId {
     NodeId::new(id).unwrap()
 }
@@ -281,7 +260,7 @@ fn api_listen_validation_accepts_wildcards_but_not_zero_port_multicast_broadcast
 
 #[test]
 fn commits_use_hashed_auth_and_explicit_api_configuration_preserves_complete_material() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = seed(&directory.state(), false);
     assert_state(
         &store.load().unwrap().unwrap(),
@@ -294,7 +273,7 @@ fn commits_use_hashed_auth_and_explicit_api_configuration_preserves_complete_mat
         .unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(directory.state().join("state.json")).unwrap()).unwrap();
-    assert_eq!(json["management_storage_version"], 7);
+    assert_eq!(json["management_storage_version"], 8);
     assert!(json.get("api").is_none());
     store
         .commit_with_api(
@@ -313,12 +292,13 @@ fn commits_use_hashed_auth_and_explicit_api_configuration_preserves_complete_mat
     );
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(directory.state().join("state.json")).unwrap()).unwrap();
-    assert_eq!(json["management_storage_version"], 7);
+    assert_eq!(json["management_storage_version"], 8);
     assert_eq!(
         json["api"],
         serde_json::json!({"listen":"0.0.0.0:51820","admin_public_key":vec![181;32]})
     );
-    assert_eq!(json.as_object().unwrap().len(), 6);
+    assert_eq!(json["legacy_server_device_keys"], serde_json::json!([]));
+    assert_eq!(json.as_object().unwrap().len(), 7);
     drop(store);
     fresh_verify(&directory.state(), true);
 }
@@ -326,7 +306,7 @@ fn commits_use_hashed_auth_and_explicit_api_configuration_preserves_complete_mat
 #[test]
 fn configuration_and_settings_pin_failures_do_not_touch_current_or_pending() {
     for configured in [false, true] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = seed(&directory.state(), configured);
         let before = fs::read(directory.state().join("state.json")).unwrap();
         let pending = directory.state().join(".pending");
@@ -398,7 +378,7 @@ fn configuration_and_settings_pin_failures_do_not_touch_current_or_pending() {
 
 #[test]
 fn all_six_changes_and_credential_rotation_preserve_settings_without_public_projection_leakage() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = seed(&directory.state(), true);
     let changes = [
         ManagementChange::AddClient {
@@ -458,7 +438,7 @@ fn all_six_changes_and_credential_rotation_preserve_settings_without_public_proj
         let json: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.state().join("state.json")).unwrap())
                 .unwrap();
-        assert_eq!(json["management_storage_version"], 7);
+        assert_eq!(json["management_storage_version"], 8);
         let public = candidate.to_json().unwrap();
         assert!(!public.contains("\"api\""));
         assert!(!public.contains("admin_public_key"));
@@ -576,7 +556,7 @@ fn explicit_api_settings_reject_ambiguous_fields_and_invalid_addresses() {
         cases.push(candidate.to_string());
     }
     for input in cases {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = ManagementStore::initialize(&directory.state()).unwrap();
         private_file(&directory.state().join("state.json"), input.as_bytes());
         private_file(&directory.state().join(".pending"), b"do not repair input");
@@ -596,7 +576,7 @@ fn explicit_api_settings_reject_ambiguous_fields_and_invalid_addresses() {
             b"do not repair input"
         );
     }
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let store = ManagementStore::initialize(&directory.state()).unwrap();
     private_file(&directory.state().join("state.json"), valid.as_bytes());
     assert_state(
@@ -613,7 +593,7 @@ fn snapshots_retain_both_nested_document_and_whole_snapshot_byte_bounds() {
     let envelope_limit = MAX_MANAGEMENT_BYTES + 4096;
     for configured in [false, true] {
         let check = |input: &[u8], accepted| {
-            let directory = Directory::new();
+            let directory = TestDirectory::create();
             let store = ManagementStore::initialize(&directory.state()).unwrap();
             private_file(&directory.state().join("state.json"), input);
             if accepted {
@@ -648,14 +628,14 @@ fn snapshots_retain_both_nested_document_and_whole_snapshot_byte_bounds() {
 
 #[test]
 fn explicit_api_publication_respects_existing_lock_wrong_role_and_unsafe_pending_boundaries() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = seed(&directory.state(), false);
     assert!(matches!(
         ManagementStore::open(&directory.state()),
         Err(StoreError::Locked)
     ));
     let before = fs::read(directory.state().join("state.json")).unwrap();
-    let outside = directory.0.join("outside");
+    let outside = directory.path().join("outside");
     private_file(&outside, b"must not be followed");
     symlink(&outside, directory.state().join(".pending")).unwrap();
     assert!(matches!(
@@ -673,7 +653,7 @@ fn explicit_api_publication_respects_existing_lock_wrong_role_and_unsafe_pending
         fs::read(directory.state().join("state.json")).unwrap(),
         before
     );
-    let other = directory.0.join("gateway");
+    let other = directory.path().join("gateway");
     let mut gateway = Store::initialize(&other).unwrap();
     let node = node("gateway");
     let keys = key();
@@ -713,7 +693,7 @@ fn settings_publication_errors_recover_a_whole_snapshot_and_require_correct_cas(
         (CommitStage::AfterFileSync, false),
         (CommitStage::AfterRename, true),
     ] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = seed(&directory.state(), false);
         let result = store.commit_with_api_and_checkpoint(
             &document(6, true),
@@ -758,7 +738,7 @@ fn settings_publication_errors_recover_a_whole_snapshot_and_require_correct_cas(
 #[test]
 fn crash_either_side_of_rename_retains_complete_api_settings_and_releases_the_lock() {
     for (mode, published) in [("before-rename", false), ("after-rename", true)] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         drop(seed(&directory.state(), false));
         let mut writer = child(&directory.state(), mode);
         writer

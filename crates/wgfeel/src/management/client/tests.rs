@@ -160,6 +160,32 @@ impl Installation {
         assert_eq!(response.status, 200);
         serde_json::from_slice(&response.body).unwrap()
     }
+    fn register_laptop(&self, user: &str) {
+        self.ui(
+            &["device", "add", "--user", user, "--name", "laptop"],
+            &STANDARD.encode([59; 32]),
+        )
+        .unwrap();
+    }
+    fn redeem(&self, admin: &str, screen: &str, public: u8) -> Response {
+        let token = screen
+            .lines()
+            .find(|s| wgfeel_management::is_device_invitation_format(s))
+            .unwrap();
+        let body = serde_json::to_vec(
+            &serde_json::json!({"device_token":token,"public_key":STANDARD.encode([public;32])}),
+        )
+        .unwrap();
+        call(
+            &self.path.join("instance/state/api.sock"),
+            &format!("Bearer {admin}"),
+            "POST",
+            "/api/v1/device-enrollment",
+            None,
+            &body,
+        )
+        .unwrap()
+    }
     fn gateway(&self) {
         let body = serde_json::json!({
             "id": "edge", "public_key": STANDARD.encode([51; 32]),
@@ -170,7 +196,16 @@ impl Installation {
             "",
             "POST",
             "/api/v1/gateways",
-            Some(1),
+            call(
+                &self.path.join("instance/state/api.sock"),
+                "",
+                "GET",
+                "/api/v1/users",
+                None,
+                b"",
+            )
+            .unwrap()
+            .generation,
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
@@ -183,37 +218,118 @@ fn uuid(value: &str) {
     assert!(b"89ab".contains(&value.as_bytes()[19]));
 }
 #[test]
-fn adding_a_user_without_a_gateway_reports_how_to_finish_device_setup() {
+fn user_add_without_a_gateway_reports_an_id_and_creates_no_devices() {
     let install = Installation::new();
-    let mut out = Vec::new();
-    let error = run_with_io(
-        &["user".into(), "add".into(), "Alice".into()],
-        &install.path,
-        &mut io::Cursor::new("laptop\n"),
-        &mut out,
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(error, "Management rejected request");
+    let out = install.ui(&["user", "add", "Alice"], "").unwrap();
     let users = install.users();
-    let users = users["users"].as_array().unwrap();
-    assert_eq!(users.len(), 1);
-    let id = users[0]["id"].as_str().unwrap();
-    assert!(users[0]["devices"].as_array().unwrap().is_empty());
-    let out = String::from_utf8(out).unwrap();
-    assert!(out.contains("gateway_required"));
-    assert!(out.contains(&format!("wgfeel user show {id}")));
-    assert!(out.contains(&format!("wgfeel device add --user {id}")));
+    let owner = &users["users"][0];
+    let id = owner["id"].as_str().unwrap();
+    uuid(id);
+    assert_eq!(out, format!("User added: Alice ({id})\n"));
+    assert_eq!(owner["devices"], serde_json::json!([]));
 }
+
 #[test]
-fn installed_menus_generate_ids_show_native_config_and_confirm_every_deletion() {
+fn device_add_selects_an_owner_offers_a_default_name_and_registers_the_pasted_key() {
+    let install = Installation::new();
+    install.gateway();
+    for who in ["Alice", "Bob"] {
+        install.ui(&["user", "add", who], "").unwrap();
+    }
+    let initial = install.users();
+    let owner = initial["users"][1]["id"].as_str().unwrap();
+    install.register_laptop(owner);
+    let before = install.users();
+    for input in ["0\n", "\n"] {
+        let screen = install.ui(&["device", "add"], input).unwrap();
+        assert!(screen.contains("Select user") && screen.contains("0. cancel"));
+        assert_eq!(install.users(), before);
+    }
+    assert!(
+        install
+            .ui(&["device", "add"], "2\n\ninvalid-key\n")
+            .is_err()
+    );
+    assert_eq!(install.users(), before);
+    let key = STANDARD.encode([58; 32]);
+    let screen = install
+        .ui(&["device", "add"], &format!("2\n\n{key}\n"))
+        .unwrap();
+    assert!(screen.contains("Select user [0]:") && screen.contains("Enter device name [device2]:"));
+    assert!(screen.contains("Enter public key:") && screen.contains("Device added: device2"));
+    assert!(!screen.contains("wgfd_"));
+    let data = install.users();
+    assert_eq!(data["users"][0]["devices"], before["users"][0]["devices"]);
+    let device = data["users"][1]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["metadata"]["name"] == "device2")
+        .unwrap();
+    uuid(device["id"].as_str().unwrap());
+    assert!(device["registration"].is_object());
+    assert!(!device["addresses"].as_array().unwrap().is_empty());
+
+    let snapshot = install.users();
+    let screen = install
+        .ui(&["device", "add", "--get-token"], "2\n")
+        .unwrap();
+    assert!(
+        screen
+            .lines()
+            .last()
+            .is_some_and(wgfeel_management::is_device_invitation_format)
+    );
+    assert!(!screen.contains("Enter device name") && !screen.contains("Enter public key"));
+    assert_eq!(install.users(), snapshot);
+}
+
+#[test]
+fn first_and_later_device_invitations_only_register_on_redemption() {
+    let install = Installation::new();
+    install.ui(&["user", "add", "Alice"], "").unwrap();
+    let initial = install.users();
+    let id = initial["users"][0]["id"].as_str().unwrap();
+    let first = install
+        .ui(
+            &[
+                "device",
+                "add",
+                "--get-token",
+                "--user",
+                id,
+                "--name",
+                "phone",
+            ],
+            "",
+        )
+        .unwrap();
+    let second = install
+        .ui(&["device", "add", "--get-token", "--name", "laptop"], "1\n")
+        .unwrap();
+    assert_eq!(initial, install.users());
+    let admin = install.ui(&["token", "rotate"], "").unwrap();
+    let missing_entry = install.redeem(admin.trim(), &first, 53);
+    assert_eq!(missing_entry.status, 409);
+    assert_eq!(initial, install.users());
+    install.gateway();
+    assert_eq!(install.redeem(admin.trim(), &first, 53).status, 201);
+    assert_eq!(install.redeem(admin.trim(), &first, 54).status, 401);
+    assert_eq!(install.redeem(admin.trim(), &second, 54).status, 201);
+    let data = install.users();
+    let devices = data["users"][0]["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices.iter().all(|d| d["registration"].is_object()));
+}
+
+#[test]
+fn installed_menus_generate_ids_save_public_parameters_and_confirm_every_deletion() {
     let installation = Installation::new();
     installation.gateway();
     let profile = fs::read(installation.path.join("instance/config/admin.json")).unwrap();
-    let added = installation
-        .ui(&["user", "add", "Alice"], "laptop\n0\n")
-        .unwrap();
+    let added = installation.ui(&["user", "add", "Alice"], "").unwrap();
     assert!(added.contains("User added: Alice"));
+    installation.register_laptop(installation.users()["users"][0]["id"].as_str().unwrap());
     let users = installation.users();
     let id = users["users"][0]["id"].as_str().unwrap();
     let device = users["users"][0]["devices"][0]["id"].as_str().unwrap();
@@ -221,15 +337,26 @@ fn installed_menus_generate_ids_show_native_config_and_confirm_every_deletion() 
     uuid(device);
     assert_ne!(id, device);
     assert_eq!(users["users"][0]["name"], "Alice");
+    let saved = installation.path.join("laptop.params");
     let screen = installation
-        .ui(&["user", "list"], "1\n4\n1\n0\n0\n0\n")
+        .ui(
+            &["user", "list"],
+            &format!("1\n4\n1\n3\n{}\n0\n0\n0\n", saved.display()),
+        )
         .unwrap();
     assert!(screen.contains("1. Alice, 1 devices"));
     assert!(screen.contains("1. laptop (10.203.0.2, fd77:77::2)\n"));
     assert!(!screen.contains(&format!("1. laptop ({device})")));
-    assert!(screen.contains("[Interface]\nPrivateKey = "));
-    assert!(screen.contains("Address = 10.203.0.2/16, fd77:77::2/128"));
-    assert!(screen.contains("Endpoint = 192.0.2.2:51821"));
+    assert!(screen.contains("Profile parameters saved."));
+    assert!(!screen.contains("PrivateKey"));
+    let params: serde_json::Value = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
+    assert_eq!(params["device_id"], device);
+    assert_eq!(params["device_public_key"], STANDARD.encode([59; 32]));
+    assert_eq!(
+        params["addresses"],
+        serde_json::json!(["10.203.0.2", "fd77:77::2"])
+    );
+    assert_eq!(params["peers"][0]["endpoints"][0], "192.0.2.2:51821");
     assert!(
         installation
             .ui(&["device", "show", device], "")
@@ -253,20 +380,18 @@ fn installed_menus_generate_ids_show_native_config_and_confirm_every_deletion() 
         .unwrap();
     installation.ui(&["node", "delete", "edge"], "n\n").unwrap();
     assert!(fs::read(&state).unwrap() == before);
-    assert!(
-        installation
-            .ui(&["user", "add", "Alice"], "phone\n")
-            .is_err()
-    );
+    assert!(installation.ui(&["user", "add", "Alice"], "").is_err());
     assert_eq!(fs::read(&state).unwrap(), before);
     installation.ui(&["device", "delete"], "1\n1\ny\n").unwrap();
     assert_eq!(
         installation.users()["users"][0]["devices"],
         serde_json::json!([])
     );
-    installation
-        .ui(&["device", "add"], "1\nphone\n0\n")
+    let phone = STANDARD.encode([55; 32]);
+    let added = installation
+        .ui(&["user", "show", id], &format!("1\nphone\n{phone}\n0\n"))
         .unwrap();
+    assert!(added.contains("Device added: phone"));
     let second = installation.users()["users"][0]["devices"][0]["id"]
         .as_str()
         .unwrap()
@@ -285,9 +410,8 @@ fn installed_menus_generate_ids_show_native_config_and_confirm_every_deletion() 
 fn suspend_resume_and_token_rotation_preserve_devices_names_and_keys() {
     let installation = Installation::new();
     installation.gateway();
-    installation
-        .ui(&["user"], "1\nAlice\nlaptop\n0\n0\n")
-        .unwrap();
+    installation.ui(&["user"], "1\nAlice\n0\n").unwrap();
+    installation.register_laptop(installation.users()["users"][0]["id"].as_str().unwrap());
     let users = installation.users();
     let id = users["users"][0]["id"].as_str().unwrap();
     let path = installation.path.join("instance/state/state.json");
@@ -323,7 +447,6 @@ fn invalid_commands_and_eof_cannot_mutate_state() {
     for args in [
         vec!["user"],
         vec!["user", "add"],
-        vec!["user", "add", "Alice"],
         vec!["device", "delete"],
         vec!["user", "show"],
     ] {
@@ -370,9 +493,7 @@ fn connection_options_and_private_socket_boundaries_remain_enforced() {
 fn installed_egress_commands_roundtrip_real_placement_and_grants() {
     let install = Installation::new();
     install.gateway();
-    install
-        .ui(&["user", "add", "Alice"], "laptop\n0\n")
-        .unwrap();
+    install.ui(&["user", "add", "Alice"], "").unwrap();
     let users = install.users();
     let alice = users["users"][0]["id"].as_str().unwrap();
     let source = format!(
@@ -396,7 +517,7 @@ fn installed_egress_commands_roundtrip_real_placement_and_grants() {
             &source,
         )
         .unwrap();
-    assert!(receipt.contains("Re-export and re-import"));
+    assert!(receipt.contains("rebuild and re-import"));
     let users = install.users();
     let id = users["users"][0]["egresses"][0]["egress_id"]
         .as_str()
@@ -444,12 +565,12 @@ fn broadcast_commands_and_menus_share_stored_and_inherited_settings() {
     let installation = Installation::new();
     installation.gateway();
     let screen = installation
-        .ui(
-            &["user", "add", "Alice", "--broadcast", "off"],
-            "laptop\n0\n",
-        )
+        .ui(&["user", "add", "Alice", "--broadcast", "off"], "")
         .unwrap();
-    assert!(screen.contains("Broadcast: off"));
+    assert!(screen.contains("User added: Alice"));
+    let owner = installation.users();
+    assert_eq!(owner["users"][0]["broadcast"], false);
+    installation.register_laptop(owner["users"][0]["id"].as_str().unwrap());
     let data = installation.users();
     let user = data["users"][0]["id"].as_str().unwrap();
     let first = data["users"][0]["devices"][0]["id"].as_str().unwrap();
@@ -474,6 +595,7 @@ fn broadcast_commands_and_menus_share_stored_and_inherited_settings() {
             &[
                 "device",
                 "add",
+                "--get-token",
                 "--user",
                 user,
                 "--name",
@@ -481,10 +603,18 @@ fn broadcast_commands_and_menus_share_stored_and_inherited_settings() {
                 "--broadcast",
                 "off",
             ],
-            "2\n2\n0\n",
+            "2\n2\n2\n0\n",
         )
         .unwrap();
-    assert!(screen.contains("Broadcast: off") && screen.contains("Broadcast: on"));
+    let admin = installation.ui(&["token", "rotate"], "").unwrap();
+    let response = installation.redeem(admin.trim(), &screen, 57);
+    assert_eq!(response.status, 201);
+    let device: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let phone = device["device_id"].as_str().unwrap();
+    let card = installation
+        .ui(&["device", "broadcast", "show", phone], "")
+        .unwrap();
+    assert!(card.contains("Broadcast: off"));
     let screen = installation.ui(&["user", "show", user], "6\n0\n").unwrap();
     assert!(screen.contains("6. broadcast") && screen.contains("Broadcast: off"));
     assert!(

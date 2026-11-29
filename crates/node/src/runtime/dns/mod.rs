@@ -65,7 +65,7 @@ impl Runtime {
         // Separate tenant queues: a busy crypto worker cannot block other users.
         for tenant in self.tenants.values_mut() {
             for _ in 0..16 {
-                let Some(bytes) = tenant.stack.packets.egress.front() else {
+                let Some(bytes) = tenant.stack.packets.next_packet() else {
                     break;
                 };
                 let source =
@@ -78,7 +78,7 @@ impl Runtime {
                 {
                     break;
                 }
-                tenant.stack.packets.egress.pop_front();
+                tenant.stack.packets.take_packet();
             }
         }
     }
@@ -97,20 +97,14 @@ impl Runtime {
                     tenant.stack.discard(request.target);
                     continue;
                 };
-                let limit = match request.target {
-                    Target::Tcp { .. } => None,
-                    Target::Udp { .. } => Some(
-                        Message::from_vec(&request.bytes)
-                            .ok()
-                            .and_then(|m| {
-                                m.edns
-                                    .map(|e| usize::from(e.max_payload()).clamp(512, 1232))
-                            })
-                            .unwrap_or(512),
-                    ),
-                };
-                let reply = resolver::answer(&request.bytes, network, device.id(), projection)
-                    .and_then(|reply| encode(&reply, limit));
+                let reply = parse_query(&request.bytes).and_then(|query| {
+                    let limit = match request.target {
+                        Target::Tcp { .. } => None,
+                        Target::Udp { .. } => Some(usize::from(query.max_payload().min(1232))),
+                    };
+                    let reply = resolver::answer(&query, network, device.id(), projection)?;
+                    encode(&reply, limit)
+                });
                 if let Some(bytes) = reply {
                     tenant.stack.reply(request.target, &bytes);
                 } else {
@@ -119,6 +113,12 @@ impl Runtime {
             }
         }
     }
+}
+fn parse_query(bytes: &[u8]) -> Option<Message> {
+    if bytes.len() > resolver::MAX_MESSAGE {
+        return None;
+    }
+    Message::from_vec(bytes).ok()
 }
 fn addresses(bytes: &[u8]) -> Option<(IpAddr, IpAddr)> {
     match bytes.first()? >> 4 {

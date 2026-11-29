@@ -22,6 +22,8 @@ importing an updated client configuration. Each user has a routed private
 network. An administrator can also grant selected external routes or an
 Internet exit through an imported WireGuard egress profile.
 
+Devices generate their own WireGuard keys and register the public key with main. For protected unicast between two devices, wgfeel supports independently verified inner keys and a device-side Rust bridge. The Linux setup includes a firewall guard for inactive tunnels. [Device keys and encrypted pairs](docs/DEVICE_PAIRS.md)
+
 ## Build and install
 
 See [Getting started](docs/GETTING_STARTED.md) for prerequisites, firewall rules
@@ -60,9 +62,10 @@ Key deployment details:
 
 ```sh
 wgfeel user                       # interactive administration menus on main
-wgfeel user add Alice             # creates user and first device, opens user menu
-wgfeel device add                 # select a user and add a device
-wgfeel device show                # print WireGuard client configuration
+wgfeel user add Alice             # create an empty user and print its ID
+wgfeel device add                 # register a device by pasting its public key
+wgfeel device add --get-token     # select the owner and issue a token for backend enrollment
+wgfeel device show                # view a device and its profile options
 wgfeel egress                     # import, inspect or place provider profiles
 wgfeel node list
 wgfeel config distribution        # applied configuration revisions per node

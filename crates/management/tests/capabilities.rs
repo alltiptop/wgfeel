@@ -54,7 +54,7 @@ fn provisioning_gives_private_keys_only_to_entries_and_assigns_devices_only_ther
         post(
             "/api/v1/gateways",
             serde_json::json!({
-                "id": mode, "public_key": STANDARD.encode([key;32]), "gateway_public_key":STANDARD.encode([key+100;32]),
+                "id": mode, "public_key": STANDARD.encode([key;32]), "gateway_public_key":STANDARD.encode([key+40;32]),
                 "endpoint": format!("192.0.2.{key}:51820"), "traffic": mode
             }),
         );
@@ -62,24 +62,20 @@ fn provisioning_gives_private_keys_only_to_entries_and_assigns_devices_only_ther
     let user = post("/api/v1/users", serde_json::json!({"name":"Alice"}));
     let device = post(
         &format!("/api/v1/users/{user}/devices"),
-        serde_json::json!({"name":"phone"}),
+        serde_json::json!({"name":"phone", "public_key":STANDARD.encode([81;32])}),
     );
     let exported = service.handle_local(Request {
         method: "GET",
-        target: &format!("/api/v1/users/{user}/devices/{device}/config"),
+        target: &format!("/api/v1/users/{user}/devices/{device}/profile-parameters"),
         authorization: None,
         if_match: None,
         body: b"",
     });
     assert_eq!(exported.status, 200);
-    let config = std::str::from_utf8(&exported.body).unwrap();
-    assert_eq!(
-        config
-            .lines()
-            .filter_map(|line| line.strip_prefix("# Node: "))
-            .collect::<Vec<_>>(),
-        ["entry"]
-    );
+    let profile = wgfeel_management::ProfileParameters::from_json(&exported.body).unwrap();
+    let peers = &profile.fields().peers;
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].node_id.as_str(), "entry");
     let snapshot = service.delivery_snapshot().unwrap();
     let routing = snapshot.document().routing();
     let network = &routing.config().networks()[0];

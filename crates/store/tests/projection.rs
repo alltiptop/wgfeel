@@ -1,36 +1,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use wgfeel_core::{
     Config, DevicePublicKey, GatewayAssignment, GatewayProjection, ManagementConfig, Network,
     NetworkId, NodeId, NodeKeys, Policy, TenantKeyAssignment, TenantPrivateKey,
 };
 use wgfeel_store::{CommitStage, LocalTenants, Store, StoreError};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wgfeel-projection-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
-    }
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use wgfeel_test_support::TestDirectory;
+
 fn node(value: &str) -> NodeId {
     NodeId::new(value).unwrap()
 }
@@ -89,7 +68,7 @@ fn key() -> NodeKeys {
 
 #[test]
 fn same_manager_join_keeps_atomic_commit_failure_semantics() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = Store::initialize(&directory.state()).unwrap();
     let old = projection("management", "gateway-a", 1, &["alpha"]);
     let new = projection("management", "gateway-a", 2, &["beta"]);
@@ -127,7 +106,7 @@ fn explicit_manager_transfer_is_fenced_atomic_and_replaces_all_old_tenant_materi
         Some(CommitStage::AfterRename),
         None,
     ] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = Store::initialize(&directory.state()).unwrap();
         let old = projection("old", "gateway-a", 42, &["alpha"]);
         let new = projection("new", "gateway-a", 2, &["beta"]);
@@ -252,7 +231,7 @@ fn assert_generation(store: &Store, generation: u64) {
 
 #[test]
 fn accepted_projection_and_only_local_material_survive_close_and_reopen() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = Store::initialize(&directory.state()).unwrap();
     commit(&mut store, 7);
     drop(store);
@@ -294,7 +273,7 @@ fn accepted_projection_and_only_local_material_survive_close_and_reopen() {
 
 #[test]
 fn bound_authority_cannot_be_replaced_by_a_new_caller_supplied_pin() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = Store::initialize(&directory.state()).unwrap();
     commit(&mut store, 7);
     let candidate = projection("other-management", "gateway-a", 8, &["alpha"]);
@@ -337,7 +316,7 @@ fn bound_authority_cannot_be_replaced_by_a_new_caller_supplied_pin() {
 
 #[test]
 fn revision_and_exact_local_context_validation_precede_publication() {
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     let mut store = Store::initialize(&directory.state()).unwrap();
     commit(&mut store, 7);
     for generation in [6, 7] {
@@ -414,7 +393,7 @@ fn projection_and_keys_recover_together_after_a_publication_error() {
         (CommitStage::AfterFileSync, false),
         (CommitStage::AfterRename, true),
     ] {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         let mut store = Store::initialize(&directory.state()).unwrap();
         commit(&mut store, 1);
         let result = store.commit_projection_with_checkpoint(
@@ -532,12 +511,12 @@ fn durable_projection_envelope_rejects_version_mixing_ambiguity_and_missing_mate
     }
     for case in cases {
         assert_ne!(case, valid);
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         drop(Store::initialize(&directory.state()).unwrap());
         private_write(&directory.state().join("state.json"), &case);
         assert!(Store::open(&directory.state()).unwrap().load().is_err());
     }
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     drop(Store::initialize(&directory.state()).unwrap());
     private_write(&directory.state().join("state.json"), &valid);
     assert_generation(&Store::open(&directory.state()).unwrap(), 3);
@@ -549,11 +528,11 @@ fn durable_projection_accepts_exact_file_bound_and_rejects_one_more_byte() {
     let mut exact = child_snapshot();
     assert!(exact.len() < maximum);
     exact.extend(std::iter::repeat_n(' ', maximum - exact.len()));
-    let directory = Directory::new();
+    let directory = TestDirectory::create();
     drop(Store::initialize(&directory.state()).unwrap());
     private_write(&directory.state().join("state.json"), &exact);
     assert_generation(&Store::open(&directory.state()).unwrap(), 3);
-    let oversized = Directory::new();
+    let oversized = TestDirectory::create();
     drop(Store::initialize(&oversized.state()).unwrap());
     exact.push(' ');
     private_write(&oversized.state().join("state.json"), &exact);

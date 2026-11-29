@@ -1,5 +1,7 @@
 //! Bounded HTTP/1.1 framing shared by local and encrypted API transports.
+mod connection;
 use crate::{MAX_REQUEST_BODY, Request, Response};
+pub use connection::Connection;
 
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_RESPONSE_BYTES: usize = wgfeel_core::MAX_MANAGEMENT_BYTES + MAX_HEADER_BYTES;
@@ -123,9 +125,6 @@ pub fn decode_response(input: &[u8]) -> Result<Option<Response>, HttpError> {
         status: parsed.code.ok_or(HttpError(400))?,
         generation,
         body: input[end..].to_vec(),
-        is_config: parsed.headers.iter().any(|header| {
-            header.name.eq_ignore_ascii_case("content-type") && header.value == b"text/plain"
-        }),
     }))
 }
 
@@ -254,13 +253,8 @@ pub fn encode_response(response: &Response) -> zeroize::Zeroizing<Vec<u8>> {
         _ => "Internal Server Error",
     };
     let mut output = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
         response.status,
-        if response.is_config {
-            "text/plain"
-        } else {
-            "application/json"
-        },
         response.body.len()
     );
     if let Some(generation) = response.generation {
@@ -365,7 +359,6 @@ mod tests {
             status: 201,
             generation: Some(42),
             body: "{\"name\":\"Sam’s laptop\"}".as_bytes().to_vec(),
-            is_config: false,
         };
         let wire = encode_response(&response);
         let text = std::str::from_utf8(&wire).unwrap();
@@ -373,6 +366,7 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.1 201 Created\r\n"));
         assert!(headers.contains(&format!("Content-Length: {}\r\n", response.body.len())));
         assert!(headers.contains("ETag: \"42\""));
+        assert!(headers.contains("Content-Type: application/json\r\n"));
         assert!(headers.contains("Cache-Control: no-store"));
         assert!(headers.contains("Connection: close"));
         assert_eq!(body.as_bytes(), response.body);

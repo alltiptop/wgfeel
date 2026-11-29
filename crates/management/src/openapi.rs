@@ -9,7 +9,6 @@ use serde_json::{Map, Value, json};
 use wgfeel_core::{ManagementDocument, WireManagement};
 
 pub(super) trait Payload {
-    const MEDIA_TYPE: &'static str = "application/json";
     fn encode(self) -> Result<Vec<u8>, ApiError>;
     fn schema(generator: &mut SchemaGenerator) -> Value;
 }
@@ -22,6 +21,22 @@ impl<T: Serialize + JsonSchema> Payload for T {
     }
 }
 
+/// Issuing or rotating a credential returns the secret once in the response body.
+pub(super) struct CredentialPayload<T>(pub(super) T);
+
+impl<T: Serialize + JsonSchema> Payload for CredentialPayload<T> {
+    fn encode(self) -> Result<Vec<u8>, ApiError> {
+        let mut bytes = wgfeel_protocol::encode_secret_json(&self.0)
+            .map_err(|_| ApiError(500, "encoding_failed"))?;
+        // Response takes over wiping this same allocation on drop.
+        Ok(std::mem::take(&mut *bytes))
+    }
+
+    fn schema(generator: &mut SchemaGenerator) -> Value {
+        generator.subschema_for::<T>().to_value()
+    }
+}
+
 pub(super) struct PublicConfig<'a>(pub &'a ManagementDocument);
 impl Payload for PublicConfig<'_> {
     fn encode(self) -> Result<Vec<u8>, ApiError> {
@@ -29,17 +44,6 @@ impl Payload for PublicConfig<'_> {
     }
     fn schema(generator: &mut SchemaGenerator) -> Value {
         generator.subschema_for::<WireManagement<'_>>().to_value()
-    }
-}
-
-pub(super) struct WireGuardProfile(pub Vec<u8>);
-impl Payload for WireGuardProfile {
-    const MEDIA_TYPE: &'static str = "text/plain";
-    fn encode(self) -> Result<Vec<u8>, ApiError> {
-        Ok(self.0)
-    }
-    fn schema(_: &mut SchemaGenerator) -> Value {
-        json!({"type":"string","description":"WireGuard configuration text containing the device private key."})
     }
 }
 
@@ -87,6 +91,7 @@ impl Builder {
                 .into_generator(),
         };
         routes::describe(&mut api);
+        super::device_invitation::describe(&mut api);
         let error_schema = api.outputs.subschema_for::<wgfeel_protocol::ErrorBody>();
         let mut schemas = api.outputs.take_definitions(true);
         let inputs = api.inputs.take_definitions(true);
@@ -159,7 +164,7 @@ impl Builder {
             "headers": {
                 "ETag": {"required": true, "description": "Quoted current configuration revision.", "schema": header}
             },
-            "content": {(T::MEDIA_TYPE): {"schema": T::schema(&mut self.outputs)}}
+            "content": {"application/json": {"schema": T::schema(&mut self.outputs)}}
         }));
         if kind == Kind::Placement {
             let mut accepted = responses["200"].clone();
@@ -169,7 +174,7 @@ impl Builder {
         for &(code, _) in ERRORS {
             let relevant = match code {
                 411 | 415 => matches!(kind.method(), "POST" | "PUT"),
-                412 => kind != Kind::Read,
+                412 => !matches!(kind, Kind::Read | Kind::Redeem),
                 428 => kind.requires_revision(),
                 404 | 409 | 422 => domain_errors.contains(&code),
                 _ => true,
@@ -195,7 +200,7 @@ impl Builder {
                 })
             })
             .collect();
-        if kind != Kind::Read {
+        if !matches!(kind, Kind::Read | Kind::Redeem) {
             parameters.push(json!({
                 "in": "header",
                 "name": "If-Match",
@@ -230,7 +235,7 @@ impl Builder {
 
 const ERRORS: &[(u16, &str)] = &[
     (400, "Malformed HTTP request, input or revision."),
-    (401, "Missing or invalid administrator bearer token."),
+    (401, "Missing or invalid bearer token for this operation."),
     (404, "Resource not found."),
     (409, "The resource conflicts with the current state."),
     (411, "Content-Length is required."),

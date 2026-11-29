@@ -393,13 +393,17 @@ fn selected_tenants(
     LocalTenants::new(entries).map_err(|_| ())
 }
 fn applied(projection: &GatewayProjection) -> Response {
-    Response{status:200,generation:Some(projection.generation()),body:serde_json::json!({"applied":true,"generation":projection.generation(),"recipient":projection.recipient()}).to_string().into_bytes(),is_config:false}
+    Response {
+        status: 200,
+        generation: Some(projection.generation()),
+        body: serde_json::json!({"applied":true,"generation":projection.generation(),"recipient":projection.recipient(),"device_pairs":true}).to_string().into_bytes(),
+
+    }
 }
 fn pending_response(generation: u64) -> Response {
     Response {
         status: 202,
         generation: Some(generation),
         body: b"{\"applied\":false}".to_vec(),
-        is_config: false,
     }
 }

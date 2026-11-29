@@ -417,7 +417,7 @@ fn device_body(id: Option<&str>) -> serde_json::Value {
     body
 }
 fn gateway_body(id: Option<&str>) -> serde_json::Value {
-    let mut body = serde_json::json!({"public_key": STANDARD.encode([201; 32]), "gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(201)).as_bytes()), "networks": [], "tenants": []});
+    let mut body = serde_json::json!({"public_key": STANDARD.encode([71; 32]), "gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(71)).as_bytes()), "networks": [], "tenants": []});
     if let Some(id) = id {
         body["id"] = id.into();
     }
@@ -477,13 +477,69 @@ fn open_requires_existing_management_state_and_owns_the_exclusive_store_lock() {
 }
 
 #[test]
+fn gateway_roles_reject_unusable_keys_and_current_or_former_device_identities() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let mut stored: serde_json::Value = serde_json::from_slice(&fixture.bytes()).unwrap();
+    let former_device = *wgfeel_test_support::fixture_public(&[63; 32]).as_bytes();
+    stored["legacy_server_device_keys"] = json!([former_device]);
+    // A pre-existing device can use a high-bit alias of the candidate key.
+    let mut active_alias = [11; 32];
+    active_alias[31] |= 0x80;
+    stored["document"]["config"]["networks"][0]["devices"][0]["public_key"] = json!(active_alias);
+    fs::write(
+        fixture.path().join("state.json"),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
+    let mut service = fixture.service();
+    let before = fixture.bytes();
+    let mut low_order = [0; 32];
+    low_order[0] = 1;
+    let mut noncanonical = [53; 32];
+    noncanonical[31] |= 0x80;
+    let input = json!({
+        "id": "candidate", "public_key": STANDARD.encode([54; 32]),
+        "gateway_public_key": STANDARD.encode([55; 32]), "users": ["alice"],
+        "tenants": [{"user": "alice", "public_key": STANDARD.encode([56; 32])}]
+    });
+    for path in [
+        "/public_key",
+        "/gateway_public_key",
+        "/tenants/0/public_key",
+    ] {
+        for key in [low_order, noncanonical, former_device, [11; 32]] {
+            let mut body = input.clone();
+            *body.pointer_mut(path).unwrap() = json!(STANDARD.encode(key));
+            let result = authorized(
+                &mut service,
+                "POST",
+                "/api/v1/gateways",
+                Some(7),
+                &serde_json::to_vec(&body).unwrap(),
+            );
+            assert_eq!(result.status, 422, "{path}");
+        }
+    }
+    assert_eq!(fixture.bytes(), before);
+    let result = authorized(
+        &mut service,
+        "POST",
+        "/api/v1/gateways",
+        Some(7),
+        &serde_json::to_vec(&input).unwrap(),
+    );
+    assert_eq!(result.status, 201);
+}
+
+#[test]
 fn gateway_user_scope_resolves_the_assigned_network_without_changing_its_identity() {
     let fixture = Fixture::new();
     let mut service = fixture.service();
     let before = document(&mut service);
     for body in [
-        serde_json::json!({"id":"scoped","public_key":STANDARD.encode([201;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(201)).as_bytes()),"users":["missing"]}),
-        serde_json::json!({"id":"scoped","public_key":STANDARD.encode([201;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(201)).as_bytes()),"users":["alice"],"networks":["beta"]}),
+        serde_json::json!({"id":"scoped","public_key":STANDARD.encode([71;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(71)).as_bytes()),"users":["missing"]}),
+        serde_json::json!({"id":"scoped","public_key":STANDARD.encode([71;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(71)).as_bytes()),"users":["alice"],"networks":["beta"]}),
     ] {
         let bytes = fixture.bytes();
         error(
@@ -498,7 +554,7 @@ fn gateway_user_scope_resolves_the_assigned_network_without_changing_its_identit
         );
         assert_eq!(fixture.bytes(), bytes);
     }
-    let body = serde_json::json!({"id":"scoped","public_key":STANDARD.encode([201;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(201)).as_bytes()),"users":["alice"],"tenants":[{"user":"alice","public_key":STANDARD.encode([202;32])}]});
+    let body = serde_json::json!({"id":"scoped","public_key":STANDARD.encode([71;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(71)).as_bytes()),"users":["alice"],"tenants":[{"user":"alice","public_key":STANDARD.encode([72;32])}]});
     success(
         &authorized(
             &mut service,
@@ -520,7 +576,7 @@ fn gateway_user_scope_resolves_the_assigned_network_without_changing_its_identit
     );
     assert_eq!(
         after.routing().assignments().last().unwrap(),
-        &assignment("scoped", 201, &["alpha"], &[("alpha", 202)])
+        &assignment("scoped", 71, &["alpha"], &[("alpha", 72)])
     );
     let response = authorized(&mut service, "GET", "/api/v1/gateways/scoped", None, b"");
     let public: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
@@ -609,9 +665,12 @@ const PUBLIC_ROUTES: &[(&str, &str)] = &[
     ("users/{user}/suspend", "POST"),
     ("users/{user}/resume", "POST"),
     ("users/{user}/devices", "GET POST"),
+    ("users/{user}/device-invitations", "POST"),
+    ("device-enrollment", "POST"),
+    ("users/{user}/device-pairs", "GET"),
+    ("users/{user}/device-pairs/{first}/{second}", "PUT DELETE"),
     ("users/{user}/devices/{device}", "DELETE GET"),
-    ("users/{user}/devices/{device}/config", "GET"),
-    ("users/{user}/devices/{device}/config/{network}", "GET"),
+    ("users/{user}/devices/{device}/profile-parameters", "GET"),
     ("egresses", "GET POST"),
     ("egresses/{egress}", "DELETE GET PUT"),
     ("egresses/{egress}/node", "GET PUT"),
@@ -624,6 +683,39 @@ const PUBLIC_ROUTES: &[(&str, &str)] = &[
 ];
 
 #[test]
+fn device_enrollment_rejects_wrong_methods_after_authenticating_on_both_transports() {
+    let fixture = Fixture::new();
+    let mut service = fixture.service();
+    let admin = bearer(211);
+    let wrong = bearer(212);
+    for local in [false, true] {
+        for method in ["GET", "PUT", "DELETE"] {
+            for (authorization, status, code) in [
+                (None, 401, "unauthorized"),
+                (Some(wrong.as_str()), 401, "unauthorized"),
+                (Some(admin.as_str()), 405, "method_not_allowed"),
+            ] {
+                let request = Request {
+                    method,
+                    target: "/api/v1/device-enrollment",
+                    authorization,
+                    if_match: None,
+                    body: b"",
+                };
+                let response = if local {
+                    service.handle_local(request)
+                } else {
+                    service.handle(request)
+                };
+                assert_eq!(response.status, status, "{method}, local={local}");
+                let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(body["error"], code);
+            }
+        }
+    }
+}
+
+#[test]
 fn every_route_requires_the_retained_bearer_before_any_mutation() {
     let fixture = Fixture::new();
     let before = fixture.bytes();
@@ -633,6 +725,8 @@ fn every_route_requires_the_retained_bearer_before_any_mutation() {
         let path = format!("/api/v1/{route}")
             .replace("{user}", "alice")
             .replace("{device}", "shared")
+            .replace("{first}", "shared")
+            .replace("{second}", "keep")
             .replace("{network}", "alpha")
             .replace("{gateway}", "gateway-one")
             .replace("{egress}", "office");
@@ -644,7 +738,7 @@ fn every_route_requires_the_retained_bearer_before_any_mutation() {
             }
             // An unknown route also rejects anonymous requests. Prove that this
             // method reaches its own validation with a valid bearer, without writing.
-            let (revision, body, status) = if method == "GET" {
+            let (revision, body, status) = if route == "device-enrollment" || method == "GET" {
                 (None, b"{}".as_slice(), 400)
             } else {
                 (Some(6), b"".as_slice(), 412)
@@ -730,7 +824,7 @@ fn six_mutations_persist_cascades_and_preserve_unrelated_owners_and_secrets() {
             "fd00:1::3".parse().unwrap()
         ]
     );
-    let new_gateway = serde_json::json!({"id":"gateway-new", "public_key":STANDARD.encode([201;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(201)).as_bytes()), "users":[user], "tenants":[{"user":user,"public_key":STANDARD.encode([202;32])}]});
+    let new_gateway = serde_json::json!({"id":"gateway-new", "public_key":STANDARD.encode([71;32]),"gateway_public_key":STANDARD.encode(wgfeel_test_support::fixture_gateway_public(&key(71)).as_bytes()), "users":[user], "tenants":[{"user":user,"public_key":STANDARD.encode([72;32])}]});
     success(
         &authorized(
             &mut service,
@@ -950,7 +1044,7 @@ fn strict_json_targets_methods_and_empty_read_delete_bodies_are_checked() {
         "\"tenants\":[]",
         &format!(
             "\"tenants\":[{{\"network\":\"alpha\",\"network\":\"beta\",\"public_key\":\"{}\"}}]",
-            STANDARD.encode([202; 32])
+            STANDARD.encode([72; 32])
         ),
     );
     error(
@@ -1289,7 +1383,7 @@ fn openapi_contract_covers_public_operations_and_preserves_wire_types() {
             assert_eq!(
                 operation.get("security").unwrap_or(&api["security"]),
                 &api["security"],
-                "{method} {route} must require a bearer"
+                "{method} {route} must require its scoped bearer"
             );
         }
     }
@@ -1353,12 +1447,15 @@ fn openapi_contract_covers_public_operations_and_preserves_wire_types() {
         ["traffic"];
     assert_eq!(traffic["default"], "entry");
     assert_eq!(traffic["enum"], json!(["entry", "relay", "off"]));
-    let config = &paths["/api/v1/users/{user}/devices/{device}/config/{network}"]["get"];
+    let register = &paths["/api/v1/users/{user}/devices"]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"];
+    assert_eq!(register["required"], json!(["name", "public_key"]));
+    assert_eq!(register["properties"]["public_key"]["type"], "string");
+    let profile = &paths["/api/v1/users/{user}/devices/{device}/profile-parameters"]["get"];
     assert_eq!(
-        config["responses"]["200"]["content"]["text/plain"]["schema"]["type"],
-        "string"
+        profile["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProfileParameters"
     );
-    assert_eq!(config["parameters"].as_array().unwrap().len(), 3);
     let schemas = &api["components"]["schemas"];
     assert_eq!(
         schemas["WireManagement"]["properties"]["config"]["$ref"],
@@ -1380,6 +1477,9 @@ fn openapi_contract_covers_public_operations_and_preserves_wire_types() {
     );
     assert_eq!(fixture.bytes(), snapshot);
 }
+
+#[path = "api/device_profiles.rs"]
+mod device_profiles;
 
 #[path = "api/egress.rs"]
 mod egress;
@@ -1498,4 +1598,93 @@ fn catalog_only_devices_are_visible_and_neither_broadcast_operation_can_register
         );
         assert_eq!(r.status, 404);
     }
+}
+
+#[test]
+fn user_suspension_and_deletion_revoke_outstanding_device_invitations() {
+    use serde_json::Value;
+    let fixture = Fixture::new();
+    let mut service = fixture.service();
+    let issue = |service: &mut ManagementService, owner: &str, revision| {
+        authorized(
+            service,
+            "POST",
+            &format!("/api/v1/users/{owner}/device-invitations"),
+            Some(revision),
+            br#"{"name":"Phone"}"#,
+        )
+    };
+    let token = |issued: Response| {
+        assert_eq!(issued.status, 201);
+        serde_json::from_slice::<Value>(&issued.body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let alice = token(issue(&mut service, "alice", 7));
+    let bob = token(issue(&mut service, "bob", 7));
+    assert!(alice != bob);
+    let enrollment = "/api/v1/device-enrollment";
+    let body = serde_json::to_vec(&serde_json::json!({
+        "device_token": alice,
+        "name": "Laptop",
+        "public_key": STANDARD.encode([59; 32])
+    }))
+    .unwrap();
+    let local = service.handle_local(Request {
+        method: "POST",
+        target: enrollment,
+        authorization: None,
+        if_match: None,
+        body: &body,
+    });
+    assert_eq!(local.status, 401);
+    // The invitation fixes the name as Phone, even for an authenticated caller.
+    assert_eq!(
+        authorized(&mut service, "POST", enrollment, None, &body).status,
+        422
+    );
+    let redeem = |service: &mut ManagementService, token: &str| {
+        authorized(
+            service,
+            "POST",
+            "/api/v1/device-enrollment",
+            None,
+            &serde_json::to_vec(&serde_json::json!({"device_token":token,"public_key":"invalid"}))
+                .unwrap(),
+        )
+        .status
+    };
+    assert_eq!(
+        authorized(
+            &mut service,
+            "POST",
+            "/api/v1/users/alice/suspend",
+            Some(7),
+            b"{}"
+        )
+        .status,
+        201
+    );
+    assert_eq!(issue(&mut service, "alice", 8).status, 409);
+    assert_eq!(redeem(&mut service, &alice), 401);
+    assert_eq!(
+        authorized(
+            &mut service,
+            "POST",
+            "/api/v1/users/alice/resume",
+            Some(8),
+            b"{}"
+        )
+        .status,
+        201
+    );
+    assert_eq!(redeem(&mut service, &alice), 401);
+    // Bob's invitation remains usable; only its submitted public key is invalid.
+    assert_eq!(redeem(&mut service, &bob), 422);
+    assert_eq!(
+        authorized(&mut service, "DELETE", "/api/v1/users/bob", Some(9), b"").status,
+        200
+    );
+    assert_eq!(redeem(&mut service, &bob), 401);
 }

@@ -366,11 +366,71 @@ fn verified_activation_is_durable_and_repeat_join_has_one_membership_and_stable_
 }
 
 #[test]
+fn unusable_or_previously_managed_keys_leave_the_invitation_available() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let former_device = *wgfeel_test_support::fixture_public(&[63; 32]).as_bytes();
+    let mut stored: serde_json::Value = serde_json::from_slice(&fixture.bytes()).unwrap();
+    stored["legacy_server_device_keys"] = json!([former_device]);
+    fs::write(
+        fixture.0.join("state/state.json"),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
+    let mut service = fixture.open();
+    let before = fixture.bytes();
+    let (invitation, peer) = issue(&mut service);
+    let mut low_order = [0; 32];
+    low_order[0] = 1;
+    let mut noncanonical = [53; 32];
+    noncanonical[31] |= 0x80;
+    let mut former_alias = former_device;
+    former_alias[31] |= 0x80;
+    for field in ["public_key", "gateway_public_key"] {
+        for (key, status) in [
+            (low_order, 400),
+            (noncanonical, 400),
+            (former_device, 409),
+            (former_alias, 409),
+        ] {
+            let mut candidate = serde_json::to_value(claim()).unwrap();
+            candidate[field] = json!(key);
+            let body = serde_json::to_vec(&candidate).unwrap();
+            let response =
+                service.handle_enrollment(invitation.id(), &peer, request(ENROLLMENT_PATH, &body));
+            assert_eq!(response.status, status, "{field}");
+        }
+    }
+    assert!(service.pending_enrollments().is_empty());
+    assert_eq!(fixture.bytes(), before);
+    assert_eq!(submit(&mut service, &invitation, &peer).status, 202);
+}
+
+#[test]
 fn conflicting_candidate_does_not_consume_invitation_and_removal_revokes_activated_attempt() {
     let fixture = Fixture::new();
     let mut service = fixture.open();
     let (invitation, peer) = issue(&mut service);
     let candidate = claim();
+    let main = wgfeel_test_support::fixture_node_keys([197; 32]);
+    let mesh = wgfeel_test_support::fixture_public(main.gateway().expose_bytes());
+    for (reserved, status) in [
+        (&peer, 403),
+        (invitation.management_public_key(), 403),
+        (&mesh, 409),
+    ] {
+        let mut alias = *reserved.as_bytes();
+        alias[31] |= 0x80;
+        let mut candidate = serde_json::to_value(&candidate).unwrap();
+        candidate["gateway_public_key"] = serde_json::json!(alias);
+        let body = serde_json::to_vec(&candidate).unwrap();
+        assert_eq!(
+            service
+                .handle_enrollment(invitation.id(), &peer, request(ENROLLMENT_PATH, &body))
+                .status,
+            status
+        );
+    }
     let conflict = EnrollmentClaim::new(
         node("manager"),
         candidate.public_key().clone(),

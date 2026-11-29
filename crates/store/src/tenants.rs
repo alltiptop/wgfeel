@@ -1,5 +1,5 @@
 use crate::{DiskSecret, StoreError};
-use serde::{Deserialize, Serialize, ser::SerializeSeq};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use wgfeel_core::{Config, GatewayProjection, MAX_NETWORKS, NetworkId, NodeKeys, TenantPrivateKey};
 
@@ -133,13 +133,9 @@ struct WriteTenant<'a> {
 
 impl Serialize for WriteTenants<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for (network, key) in &self.0.0 {
-            sequence.serialize_element(&WriteTenant {
-                network: network.as_str(),
-                private_key: key.expose_bytes(),
-            })?;
-        }
-        sequence.end()
+        serializer.collect_seq(self.0.0.iter().map(|(network, key)| WriteTenant {
+            network: network.as_str(),
+            private_key: key.expose_bytes(),
+        }))
     }
 }

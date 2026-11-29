@@ -98,7 +98,7 @@ pub(super) struct Server {
     path: PathBuf,
     dev: u64,
     ino: u64,
-    connections: Vec<Connection>,
+    connections: Vec<http::Connection<UnixStream>>,
 }
 impl Server {
     pub fn bind(path: &Path) -> Result<Self, &'static str> {
@@ -159,13 +159,11 @@ impl Server {
             match self.listener.accept() {
                 Ok((stream, _)) if self.connections.len() < 4 => {
                     if owner(&stream).is_ok() && stream.set_nonblocking(true).is_ok() {
-                        self.connections.push(Connection {
+                        self.connections.push(http::Connection::new(
                             stream,
-                            input: Zeroizing::new(Vec::with_capacity(CAPACITY)),
-                            output: None,
-                            sent: 0,
-                            deadline: Instant::now() + Duration::from_secs(3),
-                        });
+                            CAPACITY,
+                            Instant::now() + Duration::from_secs(3),
+                        ));
                     }
                 }
                 Ok(_) => (),
@@ -175,7 +173,7 @@ impl Server {
             }
         }
         self.connections
-            .retain_mut(|connection| connection.poll(&mut handler));
+            .retain_mut(|connection| connection.progress(usize::MAX, |_, _| None, &mut handler));
         Ok(())
     }
 }
@@ -186,60 +184,5 @@ impl Drop for Server {
         }) {
             let _ = fs::remove_file(&self.path);
         }
-    }
-}
-struct Connection {
-    stream: UnixStream,
-    input: Zeroizing<Vec<u8>>,
-    output: Option<Zeroizing<Vec<u8>>>,
-    sent: usize,
-    deadline: Instant,
-}
-impl Connection {
-    fn poll(&mut self, handler: &mut impl FnMut(Request<'_>) -> Response) -> bool {
-        if Instant::now() >= self.deadline {
-            return false;
-        }
-        if self.output.is_none() {
-            let mut chunk = Zeroizing::new([0; 4096]);
-            match self.stream.read(chunk.as_mut_slice()) {
-                Ok(0) => return false,
-                Ok(count) => {
-                    if self.input.len() + count > CAPACITY {
-                        return false;
-                    }
-                    self.input.extend_from_slice(&chunk[..count]);
-                    match http::decode_request(&self.input) {
-                        Ok(Some(request)) => {
-                            self.output = Some(http::encode_response(&handler(request)))
-                        }
-                        Ok(None) => (),
-                        Err(_) => return false,
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return false,
-            }
-        }
-        if let Some(output) = &self.output {
-            match self.stream.write(&output[self.sent..]) {
-                Ok(0) => return false,
-                Ok(count) => self.sent += count,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return false,
-            }
-            if self.sent == output.len() {
-                return false;
-            }
-        }
-        true
     }
 }

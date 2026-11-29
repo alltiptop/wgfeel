@@ -1,5 +1,6 @@
 use super::*;
 use wgfeel_core::Destination;
+use wgfeel_management::ProfileParameters;
 
 fn external_profile() -> String {
     format!(
@@ -26,6 +27,10 @@ fn unplaced_egress_survives_other_changes_and_restart_only_on_main() {
     // Start from the shape written by the previous release.
     let mut legacy: serde_json::Value = serde_json::from_slice(&fixture.bytes()).unwrap();
     legacy["management_storage_version"] = 6.into();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("legacy_server_device_keys");
     legacy["document"]["management_version"] = 1.into();
     legacy["document"]
         .as_object_mut()
@@ -101,7 +106,7 @@ fn unplaced_egress_survives_other_changes_and_restart_only_on_main() {
     let public = state.document().to_json().unwrap();
     assert!(public.contains(id));
     let private_state: serde_json::Value = serde_json::from_slice(&fixture.bytes()).unwrap();
-    assert_eq!(private_state["management_storage_version"], 7);
+    assert_eq!(private_state["management_storage_version"], 8);
     assert_eq!(private_state["document"]["management_version"], 2);
     let saved = &private_state["secrets"]["egresses"][0];
     assert!(saved["private_key"] == serde_json::json!([41u8; 32].to_vec()));
@@ -432,15 +437,15 @@ fn grants_follow_lpm_and_stay_in_the_export_while_the_secret_is_withdrawn() {
         "POST",
         "/api/v1/users/bob/devices",
         7,
-        json!({"name":"Bob phone","gateway":"gateway-one"}),
+        json!({"name":"Bob phone","gateway":"gateway-one","public_key":STANDARD.encode([49;32])}),
         201,
     );
     let device = native["id"].as_str().unwrap();
-    let export_path = format!("/api/v1/users/bob/devices/{device}/config");
+    let export_path = format!("/api/v1/users/bob/devices/{device}/profile-parameters");
     let export = |svc: &mut ManagementService| {
         let r = authorized(svc, "GET", &export_path, None, b"");
         assert_eq!(r.status, 200);
-        std::str::from_utf8(&r.body).unwrap().to_owned()
+        ProfileParameters::from_json(&r.body).unwrap()
     };
     let classify = |svc: &mut ManagementService, source: Endpoint, dst: &str| {
         document(svc)
@@ -451,7 +456,7 @@ fn grants_follow_lpm_and_stay_in_the_export_while_the_secret_is_withdrawn() {
     };
     let src = endpoint("beta", device);
     let baseline = export(&mut service);
-    assert!(!baseline.lines().any(|l| l.starts_with("DNS =")));
+    assert!(baseline.fields().dns.is_empty());
     let corp = imported_id(
         &mut service,
         8,
@@ -459,8 +464,14 @@ fn grants_follow_lpm_and_stay_in_the_export_while_the_secret_is_withdrawn() {
         {"user":"bob","routes":["10.40.0.0/16"],"dns":{"mode":"zones","zones":["Corp.Example"]}}]}),
     );
     let zones_only = export(&mut service);
-    assert!(zones_only.contains("# Split DNS: corp.example via 10.40.0.53\n"));
-    assert!(!zones_only.lines().any(|l| l.starts_with("DNS =")));
+    let split_dns = &zones_only.fields().split_dns;
+    assert_eq!(split_dns.len(), 1);
+    assert_eq!(split_dns[0].zone.as_str(), "corp.example");
+    assert_eq!(
+        split_dns[0].servers,
+        ["10.40.0.53".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert!(zones_only.fields().dns.is_empty());
     let broad_config = external_profile()
         .replace(&STANDARD.encode([41; 32]), &STANDARD.encode([61; 32]))
         .replace("10.40.1.2/16", "0.0.0.0/0")
@@ -472,14 +483,25 @@ fn grants_follow_lpm_and_stay_in_the_export_while_the_secret_is_withdrawn() {
         {"user":"bob","routes":["0.0.0.0/0"],"dns":{"mode":"default"}}]}),
     );
     let both = export(&mut service);
-    assert!(both.contains("DNS = 9.9.9.9\n"));
-    assert!(both.contains("# Split DNS: corp.example via 10.40.0.53\n"));
-    assert!(both.contains("# IPv6 internet traffic remains outside the tunnel."));
-    assert_eq!(both.matches("AllowedIPs =").count(), 1);
-    let allowed = both.lines().find(|l| l.starts_with("AllowedIPs")).unwrap();
+    assert_eq!(
+        both.fields().dns,
+        ["9.9.9.9".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        serde_json::to_value(&both.fields().split_dns).unwrap(),
+        serde_json::to_value(split_dns).unwrap()
+    );
+    let (home, other_peers) = both.fields().peers.split_first().unwrap();
+    assert!(other_peers.iter().all(|peer| peer.allowed_ips.is_empty()));
+    let allowed = home
+        .allowed_ips
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     for cidr in ["0.0.0.0/0", "10.40.0.0/16", "10.203.0.0/16", "fd77:77::/64"] {
-        assert!(allowed.contains(cidr))
+        assert!(allowed.iter().any(|p| p == cidr));
     }
+    assert!(allowed.iter().all(|p| p != "::/0"));
     assert!(
         matches!(classify(&mut service,src.clone(),"10.40.0.9"),Destination::Egress{egress,..} if egress.as_str()==corp)
     );
@@ -517,7 +539,12 @@ fn grants_follow_lpm_and_stay_in_the_export_while_the_secret_is_withdrawn() {
         )["placement_state"],
         "moving"
     );
-    assert!(export(&mut service) == both);
+    let mut expected = serde_json::to_value(&both).unwrap();
+    expected["revision"] = json!(11);
+    assert_eq!(
+        serde_json::to_value(export(&mut service)).unwrap(),
+        expected
+    );
     assert_eq!(
         classify(&mut service, src.clone(), "10.40.0.9"),
         Destination::Drop
@@ -539,8 +566,8 @@ fn grants_follow_lpm_and_stay_in_the_export_while_the_secret_is_withdrawn() {
     );
     json_request(&mut service, "DELETE", &grant_path, 11, json!(null), 200);
     let default_only = export(&mut service);
-    assert!(default_only.contains("DNS = 9.9.9.9\n"));
-    assert!(!default_only.contains("corp.example"));
+    assert_eq!(default_only.fields().dns, both.fields().dns);
+    assert!(default_only.fields().split_dns.is_empty());
 }
 
 #[test]
@@ -872,7 +899,7 @@ fn ipv4_only_device_exports_only_its_usable_family_and_rejects_ipv6_only_dns() {
         "POST",
         "/api/v1/users/bob/devices",
         7,
-        json!({"name":"IPv4 phone","gateway":"gateway-one","addresses":["10.203.0.19"]}),
+        json!({"name":"IPv4 phone","gateway":"gateway-one","addresses":["10.203.0.19"],"public_key":STANDARD.encode([49;32])}),
         201,
     );
     let config = external_profile().replace("10.40.1.2/16", "0.0.0.0/0");
@@ -882,15 +909,18 @@ fn ipv4_only_device_exports_only_its_usable_family_and_rejects_ipv6_only_dns() {
         json!({"node":"gateway-one","config":config,"users":[{"user":"bob","routes":["0.0.0.0/0","::/0"],"dns":{"mode":"default"}}]}),
     );
     let path = format!(
-        "/api/v1/users/bob/devices/{}/config",
+        "/api/v1/users/bob/devices/{}/profile-parameters",
         device["id"].as_str().unwrap()
     );
     let export = authorized(&mut svc, "GET", &path, None, b"");
-    let text = std::str::from_utf8(&export.body).unwrap();
-    assert!(text.contains("DNS = 10.40.0.53\n"));
-    let allowed = text.lines().find(|l| l.starts_with("AllowedIPs")).unwrap();
-    assert!(allowed.contains("0.0.0.0/0") && !allowed.contains(':'));
-    assert!(!text.contains("IPv6 internet traffic remains"));
+    let params = ProfileParameters::from_json(&export.body).unwrap();
+    assert_eq!(
+        params.fields().dns,
+        ["10.40.0.53".parse::<std::net::IpAddr>().unwrap()]
+    );
+    let allowed = &params.fields().peers[0].allowed_ips;
+    assert!(allowed.iter().all(|p| p.network().is_ipv4()));
+    assert!(allowed.iter().any(|p| p.length() == 0));
     let current = fixture.bytes();
     json_request(
         &mut svc,

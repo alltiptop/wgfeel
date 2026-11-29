@@ -154,9 +154,9 @@ pub fn request(raw: &[OsString]) -> Completion {
             "--state-dir" | "--install-dir" | "--root" => {
                 result.candidates.push(Candidate::new("@directories", ""))
             }
-            "--profile" | "--socket" | "--credential-file" | "--config-file" => {
-                result.candidates.push(Candidate::new("@files", ""))
-            }
+            "--profile" | "--socket" | "--credential-file" | "--config-file"
+            | "--public-key-file" | "--private-key-file" | "--out" | "--from-file" | "--local"
+            | "--peer" | "--parameters" => result.candidates.push(Candidate::new("@files", "")),
             "--users" => result.entity = Some(Entity::UserList),
             "--node" => result.entity = Some(Entity::EntryNodes),
             "--user" => result.entity = Some(Entity::Users),
@@ -175,7 +175,10 @@ pub fn request(raw: &[OsString]) -> Completion {
                 | "user show"
                 | "user broadcast show"
                 | "user broadcast set" => Some(Entity::Users),
-                "device show"
+                "device parameters"
+                | "device pair add"
+                | "device pair remove"
+                | "device show"
                 | "device delete"
                 | "device broadcast show"
                 | "device broadcast set" => Some(Entity::Devices),
@@ -222,6 +225,7 @@ pub fn request(raw: &[OsString]) -> Completion {
                     }
                 }
                 "user egress set" | "user egress remove" => result.entity = Some(Entity::Egresses),
+                "device pair add" | "device pair remove" => result.entity = Some(Entity::Devices),
                 "egress replace"
                     if !used.contains_key("--config-file")
                         && !used.contains_key("--config-stdin") =>

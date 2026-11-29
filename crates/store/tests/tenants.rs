@@ -2,7 +2,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use wgfeel_core::{
@@ -13,28 +12,7 @@ use wgfeel_core::{
 use wgfeel_store::{CommitStage, LocalTenants, Store, StoreError};
 use wgfeel_test_support::{ManagedChild, ProcessLimits, ProcessSpec};
 
-static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
-
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wgfeel-tenant-store-{}-{}",
-            std::process::id(),
-            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use wgfeel_test_support::TestDirectory;
 
 fn id(name: &str) -> NetworkId {
     NetworkId::new(name).unwrap()
@@ -123,12 +101,12 @@ fn write_fixture(path: &Path, contents: &str) {
     file.write_all(contents.as_bytes()).unwrap();
 }
 fn invalid_snapshot(contents: &str) {
-    let fixture = Fixture::new();
-    write_fixture(&fixture.0, contents);
-    let before = fs::read(fixture.0.join("state.json")).unwrap();
-    let store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    write_fixture(fixture.path(), contents);
+    let before = fs::read(fixture.path().join("state.json")).unwrap();
+    let store = Store::open(fixture.path()).unwrap();
     assert!(matches!(store.load(), Err(StoreError::InvalidState)));
-    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), before);
+    assert_eq!(fs::read(fixture.path().join("state.json")).unwrap(), before);
 }
 fn assert_key(local: &LocalTenants, name: &str, byte: u8) {
     assert_eq!(
@@ -143,8 +121,8 @@ fn local_mapping_is_an_explicit_subset_with_exact_key_lookup() {
     assert_eq!(local.network_ids().collect::<Vec<_>>(), vec![&id("alice")]);
     assert_key(&local, "alice", 71);
     assert!(local.private_key(&id("bob")).is_none());
-    let fixture = Fixture::new();
-    let mut store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    let mut store = Store::open(fixture.path()).unwrap();
     publish(
         &mut store,
         &config(1, &["alice", "bob"]),
@@ -178,8 +156,8 @@ fn duplicate_local_ids_and_raw_keys_are_rejected() {
 #[test]
 fn unconfigured_context_or_raw_node_key_reuse_cannot_be_committed() {
     for local in [tenants(&[("unknown", 71)]), tenants(&[("alice", 37)])] {
-        let fixture = Fixture::new();
-        let mut store = Store::open(&fixture.0).unwrap();
+        let fixture = TestDirectory::create();
+        let mut store = Store::open(fixture.path()).unwrap();
         let desired = assigned(
             &config(1, &["alice"]),
             &node(),
@@ -197,7 +175,7 @@ fn unconfigured_context_or_raw_node_key_reuse_cannot_be_committed() {
             Err(StoreError::InvalidLocalTenants)
         ));
         assert!(store.load().unwrap().is_none());
-        assert!(fs::read_dir(&fixture.0).unwrap().next().is_none());
+        assert!(fs::read_dir(fixture.path()).unwrap().next().is_none());
     }
 }
 
@@ -228,11 +206,15 @@ fn maximum_local_context_count_round_trips_and_next_entry_is_rejected() {
         Policy::new(vec![], vec![], vec![]),
     )
     .unwrap();
-    let fixture = Fixture::new();
-    let mut store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    let mut store = Store::open(fixture.path()).unwrap();
     publish(&mut store, &public, &node(), &node_key(), &local).unwrap();
     drop(store);
-    let reopened = Store::open(&fixture.0).unwrap().load().unwrap().unwrap();
+    let reopened = Store::open(fixture.path())
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
     assert_eq!(reopened.local_tenants().network_ids().count(), MAX_NETWORKS);
     for name in local.network_ids() {
         assert_eq!(
@@ -245,7 +227,7 @@ fn maximum_local_context_count_round_trips_and_next_entry_is_rejected() {
         );
     }
     assert_eq!(
-        fs::metadata(fixture.0.join("state.json"))
+        fs::metadata(fixture.path().join("state.json"))
             .unwrap()
             .permissions()
             .mode()
@@ -308,11 +290,15 @@ fn dense_maximum_configuration_and_local_keys_fit_the_unchanged_state_bound() {
         ),
     )
     .unwrap();
-    let fixture = Fixture::new();
-    let mut store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    let mut store = Store::open(fixture.path()).unwrap();
     publish(&mut store, &public, &node(), &node_key(), &local).unwrap();
     drop(store);
-    let recovered = Store::open(&fixture.0).unwrap().load().unwrap().unwrap();
+    let recovered = Store::open(fixture.path())
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
     assert_eq!(recovered.config(), &public);
     assert_eq!(
         recovered.local_tenants().network_ids().count(),
@@ -329,19 +315,25 @@ fn dense_maximum_configuration_and_local_keys_fit_the_unchanged_state_bound() {
         );
     }
     assert!(
-        fs::metadata(fixture.0.join("state.json")).unwrap().len()
+        fs::metadata(fixture.path().join("state.json"))
+            .unwrap()
+            .len()
             <= (MAX_PROJECTION_BYTES + 65_536) as u64
     );
 }
 
 #[test]
 fn assigned_snapshot_loads_without_inventing_other_keys() {
-    let fixture = Fixture::new();
+    let fixture = TestDirectory::create();
     write_fixture(
-        &fixture.0,
+        fixture.path(),
         &snapshot(Some(&format!("[{}]", entry("alice", 71)))),
     );
-    let state = Store::open(&fixture.0).unwrap().load().unwrap().unwrap();
+    let state = Store::open(fixture.path())
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
     assert_eq!(state.service_private_key().expose_bytes(), &[37; 32]);
     assert_eq!(state.config(), &config(1, &["alice", "bob"]));
     assert_key(state.local_tenants(), "alice", 71);
@@ -400,8 +392,8 @@ fn malformed_or_ambiguous_tenant_entries_fail_closed_on_load() {
 
 #[test]
 fn incomplete_key_material_cannot_replace_an_applied_projection() {
-    let fixture = Fixture::new();
-    let mut store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    let mut store = Store::open(fixture.path()).unwrap();
     let local = tenants(&[("alice", 71)]);
     publish(
         &mut store,
@@ -411,7 +403,7 @@ fn incomplete_key_material_cannot_replace_an_applied_projection() {
         &local,
     )
     .unwrap();
-    let before = fs::read(fixture.0.join("state.json")).unwrap();
+    let before = fs::read(fixture.path().join("state.json")).unwrap();
     let desired = assigned(&config(2, &["alice", "bob"]), &node(), &node_key(), &local);
     assert!(matches!(
         store.commit_projection(
@@ -424,13 +416,13 @@ fn incomplete_key_material_cannot_replace_an_applied_projection() {
         Err(StoreError::InvalidLocalTenants)
     ));
     assert_key(store.load().unwrap().unwrap().local_tenants(), "alice", 71);
-    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), before);
+    assert_eq!(fs::read(fixture.path().join("state.json")).unwrap(), before);
 }
 
 #[test]
 fn explicit_replacement_rotates_adds_and_removes_only_at_greater_generation() {
-    let fixture = Fixture::new();
-    let mut store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    let mut store = Store::open(fixture.path()).unwrap();
     publish(
         &mut store,
         &config(1, &["alice", "bob"]),
@@ -484,8 +476,8 @@ fn explicit_replacement_rotates_adds_and_removes_only_at_greater_generation() {
 
 #[test]
 fn tenant_aware_commit_cannot_replace_node_identity() {
-    let fixture = Fixture::new();
-    let mut store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    let mut store = Store::open(fixture.path()).unwrap();
     publish(
         &mut store,
         &config(1, &["alice"]),
@@ -494,7 +486,7 @@ fn tenant_aware_commit_cannot_replace_node_identity() {
         &tenants(&[("alice", 71)]),
     )
     .unwrap();
-    let before = fs::read(fixture.0.join("state.json")).unwrap();
+    let before = fs::read(fixture.path().join("state.json")).unwrap();
     assert!(matches!(
         publish(
             &mut store,
@@ -515,13 +507,13 @@ fn tenant_aware_commit_cannot_replace_node_identity() {
         ),
         Err(StoreError::IdentityChanged)
     ));
-    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), before);
+    assert_eq!(fs::read(fixture.path().join("state.json")).unwrap(), before);
 }
 
 #[test]
 fn tenant_debug_does_not_expose_private_bytes() {
-    let fixture = Fixture::new();
-    let mut store = Store::open(&fixture.0).unwrap();
+    let fixture = TestDirectory::create();
+    let mut store = Store::open(fixture.path()).unwrap();
     let local = tenants(&[("alice", 173)]);
     assert!(!format!("{local:?}").contains("173"));
     publish(
@@ -539,8 +531,8 @@ fn tenant_debug_does_not_expose_private_bytes() {
 #[test]
 fn crash_either_side_of_rename_preserves_whole_configuration_and_tenant_map() {
     for (mode, published) in [("before-rename", false), ("after-rename", true)] {
-        let fixture = Fixture::new();
-        let mut store = Store::open(&fixture.0).unwrap();
+        let fixture = TestDirectory::create();
+        let mut store = Store::open(fixture.path()).unwrap();
         publish(
             &mut store,
             &config(1, &["alice", "bob"]),
@@ -561,7 +553,10 @@ fn crash_either_side_of_rename_preserves_whole_configuration_and_tenant_map() {
             .map(Into::into)
             .to_vec(),
             vec![
-                ("WGFEEL_TENANT_DIRECTORY".into(), fixture.0.clone().into()),
+                (
+                    "WGFEEL_TENANT_DIRECTORY".into(),
+                    fixture.path().as_os_str().to_owned(),
+                ),
                 ("WGFEEL_TENANT_STAGE".into(), mode.into()),
             ],
             None,
@@ -577,9 +572,16 @@ fn crash_either_side_of_rename_preserves_whole_configuration_and_tenant_map() {
         child
             .wait_for_stdout_line(b"TENANT_CHECKPOINT_READY", Duration::from_secs(10))
             .unwrap();
-        assert!(matches!(Store::open(&fixture.0), Err(StoreError::Locked)));
+        assert!(matches!(
+            Store::open(fixture.path()),
+            Err(StoreError::Locked)
+        ));
         assert!(!child.terminate().unwrap().status.success());
-        let recovered = Store::open(&fixture.0).unwrap().load().unwrap().unwrap();
+        let recovered = Store::open(fixture.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap();
         assert_eq!(recovered.service_private_key().expose_bytes(), &[37; 32]);
         if published {
             assert_eq!(recovered.config(), &config(2, &["bob", "charlie"]));

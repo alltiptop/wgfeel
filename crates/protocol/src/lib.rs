@@ -1,6 +1,7 @@
 //! Shared bounded wire protocol; no authority, host sockets or persistent state.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use zeroize::{Zeroize, Zeroizing};
+pub mod device;
 pub mod enrollment;
 pub mod http;
 pub mod tcp;
@@ -19,7 +20,6 @@ pub struct Response {
     pub status: u16,
     pub generation: Option<u64>,
     pub body: Vec<u8>,
-    pub is_config: bool,
 }
 impl Drop for Response {
     fn drop(&mut self) {
@@ -41,9 +41,14 @@ impl Response {
             body: serde_json::json!(ErrorBody { error: code })
                 .to_string()
                 .into_bytes(),
-            is_config: false,
         }
     }
+}
+
+/// Serialize a credential into one allocation. Growing a Vec after writing a
+/// secret could leave its old allocation unwiped.
+pub fn encode_secret_json(value: &impl serde::Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    wgfeel_core::encode_secret_json_bounded(value, usize::MAX)
 }
 
 /// Canonical WireGuard Base64. This helper never echoes or retains rejected input.

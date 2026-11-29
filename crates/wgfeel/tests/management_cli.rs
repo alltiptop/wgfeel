@@ -212,12 +212,30 @@ fn http(
     body: &[u8],
     credential: u8,
 ) -> HttpResponse {
+    http_with_token(
+        fixture,
+        method,
+        path,
+        revision,
+        body,
+        &STANDARD.encode([credential; 32]),
+    )
+}
+
+fn http_with_token(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    revision: Option<u64>,
+    body: &[u8],
+    token: &str,
+) -> HttpResponse {
     let mut stream = UnixStream::connect(fixture.socket()).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     stream.set_write_timeout(Some(WAIT)).unwrap();
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: wgfeel\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        STANDARD.encode([credential; 32]),
+        token,
         body.len()
     );
     if method == "POST" {
@@ -374,7 +392,7 @@ fn terminal(fixture: &Fixture, args: &[&str], input: &str, success: bool) -> Str
     String::from_utf8(stdout).unwrap()
 }
 #[test]
-fn interactive_cli_and_rest_share_generated_ids_names_configs_and_confirmed_deletions() {
+fn interactive_cli_and_rest_share_generated_ids_public_parameters_and_confirmed_deletions() {
     let fixture = Fixture::new();
     let mut runtime = Runtime::spawn(&fixture);
     runtime.ready(7);
@@ -389,8 +407,25 @@ fn interactive_cli_and_rest_share_generated_ids_names_configs_and_confirmed_dele
         211,
     );
     assert!((200..300).contains(&added.status));
-    let added = terminal(&fixture, &["user", "add", "Alice"], "laptop\n0\n", true);
+    let added = terminal(&fixture, &["user", "add", "Alice"], "", true);
     assert!(added.contains("User added: Alice"));
+    let document = config(&fixture);
+    assert_eq!(document.routing().generation(), 9);
+    assert!(document.clients()[0].devices().is_empty());
+    let user = document.clients()[0].id().as_str();
+    let public = STANDARD.encode(wgfeel_test_support::fixture_public(&[71; 32]).as_bytes());
+    assert_eq!(
+        http(
+            &fixture,
+            "POST",
+            &format!("/api/v1/users/{user}/devices"),
+            Some(9),
+            &serde_json::to_vec(&json!({"name":"laptop", "public_key":public})).unwrap(),
+            211
+        )
+        .status,
+        201
+    );
     let document = config(&fixture);
     assert_eq!(document.routing().generation(), 10);
     let user = document.clients()[0].id().as_str();
@@ -407,11 +442,23 @@ fn interactive_cli_and_rest_share_generated_ids_names_configs_and_confirmed_dele
         b"",
         211,
     );
-    assert_eq!(exported.status, 200);
-    let config_text = std::str::from_utf8(&exported.body).unwrap();
-    assert!(config_text.contains("# Node: edge\n[Peer]\n"));
-    assert!(config_text.contains("# IPv4\nEndpoint = 192.0.2.2:51821\n"));
-    assert!(terminal(&fixture, &["device", "show", device], "", true).contains(config_text));
+    assert_eq!(exported.status, 404);
+    let parameters = http(
+        &fixture,
+        "GET",
+        &format!("/api/v1/users/{user}/devices/{device}/profile-parameters"),
+        None,
+        b"",
+        211,
+    );
+    assert_eq!(parameters.status, 200);
+    let params: Value = serde_json::from_slice(&parameters.body).unwrap();
+    assert_eq!(params["device_public_key"], public);
+    assert_eq!(params["peers"][0]["endpoints"][0], "192.0.2.2:51821");
+    let screen = terminal(&fixture, &["device", "show", device], "", true);
+    assert!(screen.contains(device));
+    assert!(screen.contains("device parameters"));
+    assert!(!screen.contains("PrivateKey"));
     let before = fixture.state_bytes();
     // The UI tests cover every cancellation spelling. Here each command must
     // also leave the running service's durable state untouched.
@@ -423,12 +470,32 @@ fn interactive_cli_and_rest_share_generated_ids_names_configs_and_confirmed_dele
         assert!(terminal(&fixture, &args, input, true).contains("Cancelled."));
         assert_eq!(fixture.state_bytes(), before);
     }
-    terminal(
+    let invite = terminal(
         &fixture,
-        &["device", "add", "--user", user, "--name", "phone"],
-        "0\n",
+        &[
+            "device",
+            "add",
+            "--get-token",
+            "--user",
+            user,
+            "--name",
+            "phone",
+        ],
+        "",
         true,
     );
+    let result = http(
+        &fixture,
+        "POST",
+        "/api/v1/device-enrollment",
+        None,
+        &serde_json::to_vec(
+            &json!({"device_token":invite.trim(), "public_key":STANDARD.encode([57;32])}),
+        )
+        .unwrap(),
+        211,
+    );
+    assert_eq!(result.status, 201);
     assert_eq!(config(&fixture).clients()[0].devices().len(), 2);
     terminal(&fixture, &["device", "delete"], "1\n1\ny\n", true);
     assert_eq!(config(&fixture).clients()[0].devices().len(), 1);
@@ -442,6 +509,114 @@ fn interactive_cli_and_rest_share_generated_ids_names_configs_and_confirmed_dele
     assert!(config(&fixture).clients().is_empty());
     restarted.stop();
 }
+
+#[test]
+fn external_device_registration_and_public_parameters_survive_restart() {
+    let fixture = Fixture::new();
+    let mut main = Runtime::spawn(&fixture);
+    main.ready(7);
+    let gateway = http(
+        &fixture,
+        "POST",
+        "/api/v1/gateways",
+        Some(7),
+        &serde_json::to_vec(&json!({
+            "id": "edge", "public_key": STANDARD.encode([51;32]),
+            "gateway_public_key": STANDARD.encode([52;32]), "endpoint": "192.0.2.2:51821"
+        }))
+        .unwrap(),
+        211,
+    );
+    assert_eq!(gateway.status, 201);
+    let owner = http(
+        &fixture,
+        "POST",
+        "/api/v1/users",
+        Some(8),
+        br#"{"name":"Alice"}"#,
+        211,
+    );
+    assert_eq!(owner.status, 201);
+    let owner: Value = serde_json::from_slice(&owner.body).unwrap();
+    let user = owner["id"].as_str().unwrap();
+    let token_file = fixture.0.join("phone.invite");
+    let add = [
+        "device",
+        "add",
+        "--get-token",
+        "--user",
+        user,
+        "--name",
+        "phone",
+        "--out",
+        token_file.to_str().unwrap(),
+    ];
+    let state = fixture.state_bytes();
+    let issued = terminal(&fixture, &add, "", true);
+    let token = fs::read_to_string(&token_file).unwrap();
+    assert!(wgfeel_management::is_device_invitation_format(&token));
+    assert_eq!(fs::metadata(&token_file).unwrap().mode() & 0o777, 0o600);
+    assert!(!issued.contains(&token));
+    terminal(&fixture, &add, "", false);
+    assert_eq!(fs::read_to_string(&token_file).unwrap(), token);
+    assert_eq!(fixture.state_bytes(), state);
+    let public_key = STANDARD.encode([53; 32]);
+    for invalid in [
+        String::new(),
+        format!("{public_key}\n{public_key}"),
+        STANDARD.encode([0; 32]),
+    ] {
+        let r = http(
+            &fixture,
+            "POST",
+            "/api/v1/device-enrollment",
+            None,
+            &serde_json::to_vec(&json!({"device_token":token,"public_key":invalid})).unwrap(),
+            211,
+        );
+        assert_eq!(r.status, 422);
+        assert_eq!(fixture.state_bytes(), state);
+    }
+    let r = http(
+        &fixture,
+        "POST",
+        "/api/v1/device-enrollment",
+        None,
+        &serde_json::to_vec(&json!({"device_token":token,"public_key":public_key})).unwrap(),
+        211,
+    );
+    assert_eq!(r.status, 201);
+    let document = config(&fixture);
+    let device = document.clients()[0].devices()[0].id().as_str();
+    let handoff = format!("wgfeel device parameters {device} --out device.params");
+    main.stop();
+
+    let mut restarted = Runtime::spawn(&fixture);
+    restarted.ready(10);
+    let card = terminal(&fixture, &["device", "show", device], "", true);
+    assert!(card.contains("phone") && card.contains(&handoff));
+    assert!(!card.contains("PrivateKey") && !card.contains("Configuration unavailable"));
+    let file = fixture.0.join("phone.params");
+    let export = [
+        "device",
+        "parameters",
+        device,
+        "--out",
+        file.to_str().unwrap(),
+    ];
+    terminal(&fixture, &export, "", true);
+    let bytes = fs::read(&file).unwrap();
+    let parameters: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parameters["device_public_key"], public_key);
+    assert_eq!(parameters["revision"], 10);
+    assert_no_secrets(&bytes);
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    fs::write(&file, b"already exists").unwrap();
+    terminal(&fixture, &export, "", false);
+    assert_eq!(fs::read(file).unwrap(), b"already exists");
+    restarted.stop();
+}
+
 #[test]
 fn stale_revision_wrong_bearer_and_manual_ids_never_change_durable_state() {
     let fixture = Fixture::new();

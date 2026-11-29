@@ -20,6 +20,19 @@ pub fn is_dns_address(address: IpAddr) -> bool {
     address == IpAddr::V4(DNS_IPV4) || address == IpAddr::V6(DNS_IPV6)
 }
 
+/// Usable IPv4 device address for an authenticated pair's UDP carrier.
+pub fn pair_transport_address(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_link_local()
+        && !matches!(
+            ip,
+            INTERNAL_NETWORK_IPV4 | INTERNAL_BROADCAST_IPV4 | DNS_IPV4
+        )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Device {
     id: DeviceId,
@@ -142,6 +155,10 @@ impl Device {
 pub struct Network {
     id: NetworkId,
     devices: Vec<Device>,
+    // Once enabled, even an empty list keeps an older binary from loading
+    // the network after its last pair is revoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_pairs: Option<Vec<[DeviceId; 2]>>,
     #[serde(skip_serializing_if = "is_false")]
     private_lan: bool,
     #[serde(skip_serializing_if = "is_true")]
@@ -172,7 +189,7 @@ impl Network {
             if !ids.insert(&device.id) {
                 return Err(DomainError::DuplicateDeviceId);
             }
-            if !keys.insert(&device.public_key) {
+            if !keys.insert(device.public_key.x25519_coordinate()) {
                 return Err(DomainError::DuplicateDeviceKey);
             }
             for address in &device.addresses {
@@ -184,6 +201,7 @@ impl Network {
         Ok(Self {
             id,
             devices,
+            device_pairs: None,
             broadcast: true,
             private_lan: false,
             suspended: false,
@@ -214,10 +232,56 @@ impl Network {
         self.suspended
     }
     pub fn with_devices(&self, devices: Vec<Device>) -> Result<Self, DomainError> {
-        Ok(Self::new(self.id.clone(), devices)?
+        let next = Self::new(self.id.clone(), devices)?
             .with_broadcast(self.broadcast)
             .with_private_lan(self.private_lan)
-            .with_suspended(self.suspended))
+            .with_suspended(self.suspended);
+        if let Some(pairs) = &self.device_pairs {
+            let ids: BTreeSet<_> = next.devices.iter().map(Device::id).collect();
+            let retained = pairs
+                .iter()
+                .filter(|pair| pair.iter().all(|id| ids.contains(id)))
+                .cloned()
+                .collect();
+            return next.with_device_pairs(retained);
+        }
+        Ok(next)
+    }
+    /// The empty policy after a revocation still requires a capable reader.
+    pub fn requires_device_pair_support(&self) -> bool {
+        self.device_pairs.is_some()
+    }
+
+    pub fn device_pairs(&self) -> &[[DeviceId; 2]] {
+        self.device_pairs.as_deref().unwrap_or_default()
+    }
+    pub fn with_device_pairs(mut self, mut pairs: Vec<[DeviceId; 2]>) -> Result<Self, DomainError> {
+        if pairs.len() > self.devices.len() / 2 {
+            return Err(DomainError::InvalidPolicyReference);
+        }
+        let eligible: BTreeSet<_> = self
+            .devices
+            .iter()
+            .filter(|device| {
+                device
+                    .addresses()
+                    .iter()
+                    .any(|ip| matches!(ip, IpAddr::V4(v4) if pair_transport_address(*v4)))
+            })
+            .map(Device::id)
+            .collect();
+        let mut seen = BTreeSet::new();
+        for pair in &mut pairs {
+            pair.sort();
+        }
+        for device in pairs.iter().flatten() {
+            if !eligible.contains(device) || !seen.insert(device) {
+                return Err(DomainError::InvalidPolicyReference);
+            }
+        }
+        pairs.sort();
+        self.device_pairs = Some(pairs);
+        Ok(self)
     }
     pub fn id(&self) -> &NetworkId {
         &self.id
@@ -411,6 +475,25 @@ impl Config {
     pub fn networks(&self) -> &[Network] {
         &self.networks
     }
+    pub fn pair_permitted(&self, source: &Endpoint, destination: &Endpoint) -> bool {
+        if source.network() != destination.network()
+            || self.decision(source, destination) != Action::Allow
+            || self.decision(destination, source) != Action::Allow
+        {
+            return false;
+        }
+        let (a, b) = if source.device() < destination.device() {
+            (source.device(), destination.device())
+        } else {
+            (destination.device(), source.device())
+        };
+        self.endpoint_network(source).is_some_and(|network| {
+            network
+                .device_pairs()
+                .binary_search_by(|[left, right]| (left, right).cmp(&(a, b)))
+                .is_ok()
+        })
+    }
     /// Resolve an address in its authenticated source context. The result is a
     /// routing identity, not authorization: callers must still apply policy.
     /// Remote candidates come only from exact directional grants, and denies
@@ -535,6 +618,12 @@ impl Config {
             .iter()
             .filter(|network| retained.contains(&network.id))
             .cloned()
+            .map(|mut network| {
+                if !scope.contains(&network.id) {
+                    network.device_pairs = None;
+                }
+                network
+            })
             .collect();
         Self::new(
             self.generation,

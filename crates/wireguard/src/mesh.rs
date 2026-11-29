@@ -47,6 +47,7 @@ pub struct BroadcastTraffic {
 pub enum MeshTraffic {
     Broadcast(BroadcastTraffic),
     Device(Traffic),
+    Pair(Traffic),
     External(ExternalTraffic),
 }
 
@@ -123,6 +124,7 @@ impl Relay {
     fn kind(&self) -> u8 {
         match &self.traffic {
             Some(MeshTraffic::Broadcast(_)) => 7,
+            Some(MeshTraffic::Pair(_)) => 8,
             Some(MeshTraffic::External(t)) => {
                 if t.direction == Direction::ToEgress {
                     5
@@ -508,7 +510,7 @@ impl Mesh {
                 vec![]
             }
             3 => self.advertisement(from, body, packet[8], now),
-            4..=7 => self.relay(from, kind, body, now),
+            4..=8 => self.relay(from, kind, body, now),
             _ => vec![],
         }
     }
@@ -598,6 +600,16 @@ impl Mesh {
                     );
             }
             MeshTraffic::Device(t) => t,
+            MeshTraffic::Pair(t) => {
+                if !self
+                    .projection
+                    .config()
+                    .pair_permitted(&t.source, &t.destination)
+                {
+                    return false;
+                }
+                t
+            }
             MeshTraffic::External(t) => {
                 let (home, owner) = match t.direction {
                     Direction::ToEgress => (relay.origin, relay.target),
@@ -772,16 +784,6 @@ fn has(bits: &[u8; BITS], index: usize) -> bool {
 fn set(bits: &mut [u8; BITS], index: usize) {
     bits[index / 8] |= 1 << (index % 8);
 }
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = bytes
-        .chunks(2)
-        .map(|part| u32::from(u16::from_be_bytes([part[0], *part.get(1).unwrap_or(&0)])))
-        .sum::<u32>();
-    while sum > 65535 {
-        sum = (sum & 65535) + (sum >> 16);
-    }
-    !(sum as u16)
-}
 fn encode(generation: u64, kind: u8, body: &[u8]) -> PacketBytes {
     encode_with_ttl(generation, kind, body, 64)
 }
@@ -798,7 +800,7 @@ fn encode_with_ttl(generation: u64, kind: u8, body: &[u8], ttl: u8) -> PacketByt
     packet.extend_from_slice(body);
     let length = packet.len() as u16;
     packet[2..4].copy_from_slice(&length.to_be_bytes());
-    let check = checksum(&packet[..20]);
+    let check = !smoltcp::wire::checksum::data(&packet[..20]);
     packet[10..12].copy_from_slice(&check.to_be_bytes());
     PacketBytes(packet)
 }
@@ -813,7 +815,7 @@ fn decode(packet: &[u8]) -> Option<(u64, u8, &[u8])> {
         || packet[9] != 253
         || packet[6..8] != [0, 0]
         || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
-        || checksum(&packet[..20]) != 0
+        || smoltcp::wire::checksum::data(&packet[..20]) != u16::MAX
         || packet[12..20] != [10, 254, 0, 1, 10, 254, 0, 1]
         || &packet[20..25] != MAGIC
     {
@@ -860,7 +862,7 @@ fn relay_packet(generation: u64, relay: &Relay, fragment: usize, chunk: &[u8]) -
             text(&mut body, t.source.device().as_str());
             text(&mut body, t.witness.device().as_str());
         }
-        Some(MeshTraffic::Device(t)) => {
+        Some(MeshTraffic::Device(t) | MeshTraffic::Pair(t)) => {
             text(&mut body, t.source.device().as_str());
             text(&mut body, t.destination.device().as_str());
         }
@@ -914,10 +916,17 @@ fn read_relay(kind: u8, body: &[u8]) -> Option<(Relay, usize, &[u8])> {
             witness: Endpoint::new(network.clone(), DeviceId::new(destination).ok()?),
         })),
         4 if source.is_empty() && destination.is_empty() => None,
-        4 => Some(MeshTraffic::Device(Traffic {
-            source: Endpoint::new(network.clone(), DeviceId::new(source).ok()?),
-            destination: Endpoint::new(network.clone(), DeviceId::new(destination).ok()?),
-        })),
+        4 | 8 => {
+            let traffic = Traffic {
+                source: Endpoint::new(network.clone(), DeviceId::new(source).ok()?),
+                destination: Endpoint::new(network.clone(), DeviceId::new(destination).ok()?),
+            };
+            Some(if kind == 8 {
+                MeshTraffic::Pair(traffic)
+            } else {
+                MeshTraffic::Device(traffic)
+            })
+        }
         5 | 6 => {
             let (&family, bytes) = rest.split_first()?;
             let (&len, bytes) = bytes.split_first()?;
