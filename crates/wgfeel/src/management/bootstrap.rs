@@ -246,52 +246,30 @@ mod tests {
         fs::{self, OpenOptions},
         io::Write,
         os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
     };
     use wgfeel_core::{
         AdminCredential, Config, ManagementConfig, ManagementDocument, NodeId, Policy,
         ServicePrivateKey,
     };
     use wgfeel_store::ManagementStore;
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    struct Directory(PathBuf);
-    impl Directory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "wgfeel-bootstrap-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            Self(path)
-        }
-        fn state(&self) -> PathBuf {
-            self.0.join("state")
-        }
-        fn profile(&self) -> PathBuf {
-            self.0.join("admin.profile")
-        }
-        fn args(&self) -> Vec<OsString> {
-            vec![
-                "--state-dir".into(),
-                self.state().into_os_string(),
-                "--profile".into(),
-                self.profile().into_os_string(),
-                "--listen".into(),
-                "0.0.0.0:51820".into(),
-                "--endpoint".into(),
-                "203.0.113.7:51820".into(),
-                "--id".into(),
-                "management".into(),
-            ]
-        }
+    use wgfeel_test_support::TestDirectory;
+
+    fn profile_path(directory: &TestDirectory) -> PathBuf {
+        directory.path().join("admin.profile")
     }
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn args(directory: &TestDirectory) -> Vec<OsString> {
+        vec![
+            "--state-dir".into(),
+            directory.state().into_os_string(),
+            "--profile".into(),
+            profile_path(directory).into_os_string(),
+            "--listen".into(),
+            "0.0.0.0:51820".into(),
+            "--endpoint".into(),
+            "203.0.113.7:51820".into(),
+            "--id".into(),
+            "management".into(),
+        ]
     }
     fn document() -> ManagementDocument {
         ManagementDocument::new(
@@ -310,9 +288,9 @@ mod tests {
     }
     #[test]
     fn init_persists_main_entry_assignment_and_corresponding_private_profile() {
-        let directory = Directory::new();
-        run(&directory.args()).expect("valid Management initialization rejected");
-        let profile = Profile::load(&directory.profile()).unwrap();
+        let directory = TestDirectory::create();
+        run(&args(&directory)).expect("valid Management initialization rejected");
+        let profile = Profile::load(&profile_path(&directory)).unwrap();
         let store = ManagementStore::open(&directory.state()).unwrap();
         let state = store.load().unwrap().unwrap();
         assert_eq!(state.document().routing().generation(), 1);
@@ -359,7 +337,10 @@ mod tests {
             state.api().unwrap().listen(),
             "0.0.0.0:51820".parse().unwrap()
         );
-        for path in [directory.profile(), directory.state().join("state.json")] {
+        for path in [
+            profile_path(&directory),
+            directory.state().join("state.json"),
+        ] {
             let meta = fs::symlink_metadata(path).unwrap();
             assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
             assert_eq!(meta.nlink(), 1);
@@ -368,7 +349,7 @@ mod tests {
         assert!(json.contains("\"management_storage_version\":8"));
         assert!(!json.contains("\"admin_credential\""));
         assert!(
-            !fs::read_to_string(directory.profile())
+            !fs::read_to_string(profile_path(&directory))
                 .unwrap()
                 .contains("\"credential\"")
         );
@@ -387,15 +368,15 @@ mod tests {
     }
     #[test]
     fn init_generates_fresh_independent_id_and_secrets_for_each_installation() {
-        let first = Directory::new();
-        let second = Directory::new();
+        let first = TestDirectory::create();
+        let second = TestDirectory::create();
         for directory in [&first, &second] {
-            let mut args = directory.args();
+            let mut args = args(directory);
             args.truncate(8);
             run(&args).unwrap();
         }
-        let first = Profile::load(&first.profile()).unwrap();
-        let second = Profile::load(&second.profile()).unwrap();
+        let first = Profile::load(&profile_path(&first)).unwrap();
+        let second = Profile::load(&profile_path(&second)).unwrap();
         assert_ne!(first.management_id(), second.management_id());
         assert_ne!(first.server_public_key(), second.server_public_key());
         assert!(
@@ -406,22 +387,22 @@ mod tests {
     }
     #[test]
     fn init_never_overwrites_existing_profile_or_existing_state() {
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(directory.profile())
+            .open(profile_path(&directory))
             .unwrap()
             .write_all(b"keep existing profile")
             .unwrap();
-        assert!(run(&directory.args()).is_err());
+        assert!(run(&args(&directory)).is_err());
         assert_eq!(
-            fs::read(directory.profile()).unwrap(),
+            fs::read(profile_path(&directory)).unwrap(),
             b"keep existing profile"
         );
         assert!(!directory.state().join("state.json").exists());
-        let directory = Directory::new();
+        let directory = TestDirectory::create();
         ManagementStore::initialize(&directory.state())
             .unwrap()
             .commit(
@@ -432,16 +413,16 @@ mod tests {
             )
             .unwrap();
         let before = fs::read(directory.state().join("state.json")).unwrap();
-        assert!(run(&directory.args()).is_err());
+        assert!(run(&args(&directory)).is_err());
         assert!(fs::read(directory.state().join("state.json")).unwrap() == before);
-        assert!(!directory.profile().exists());
+        assert!(!profile_path(&directory).exists());
     }
     #[test]
     fn profile_cannot_use_store_reserved_state_or_staging_names() {
         for name in ["state.json", ".pending", "api.sock"] {
-            let directory = Directory::new();
+            let directory = TestDirectory::create();
             drop(ManagementStore::initialize(&directory.state()).unwrap());
-            let mut args = directory.args();
+            let mut args = args(&directory);
             args[3] = directory.state().join(name).into_os_string();
             assert!(run(&args).is_err());
             assert!(!directory.state().join("state.json").exists());
@@ -459,18 +440,18 @@ mod tests {
             (7, "224.0.0.1:51820"),
             (9, "invalid/id"),
         ] {
-            let directory = Directory::new();
-            let mut args = directory.args();
+            let directory = TestDirectory::create();
+            let mut args = args(&directory);
             args[position] = value.into();
             assert!(run(&args).is_err());
-            assert!(!directory.profile().exists());
+            assert!(!profile_path(&directory).exists());
             assert!(!directory.state().exists());
         }
-        let directory = Directory::new();
-        let mut args = directory.args();
+        let directory = TestDirectory::create();
+        let mut args = args(&directory);
         args.extend(["--id".into(), "duplicate".into()]);
         assert!(run(&args).is_err());
-        assert!(!directory.profile().exists());
+        assert!(!profile_path(&directory).exists());
         assert!(!directory.state().exists());
     }
 }

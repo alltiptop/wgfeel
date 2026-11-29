@@ -1,6 +1,5 @@
 //! Ephemeral invitation authority. No token, temporary private key or unfinished
 //! claim is written into ManagementStore. A restart intentionally revokes all.
-use aws_lc_rs::agreement::{PrivateKey, X25519};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -65,17 +64,8 @@ impl Invitations {
         let mut bytes = Zeroizing::new([0u8; 32]);
         aws_lc_rs::rand::fill(bytes.as_mut_slice()).map_err(|_| EnrollmentError::Unavailable)?;
         let private = ServicePrivateKey::new(*bytes).map_err(|_| EnrollmentError::Unavailable)?;
-        let public = PrivateKey::from_private_key(&X25519, private.expose_bytes())
-            .map_err(|_| EnrollmentError::Unavailable)?
-            .compute_public_key()
+        let public = super::provision::derive(private.expose_bytes())
             .map_err(|_| EnrollmentError::Unavailable)?;
-        let public = DevicePublicKey::new(
-            public
-                .as_ref()
-                .try_into()
-                .map_err(|_| EnrollmentError::Unavailable)?,
-        )
-        .map_err(|_| EnrollmentError::Unavailable)?;
         if public.x25519_coordinate() == management_public_key.x25519_coordinate() {
             return Err(EnrollmentError::Unavailable);
         }

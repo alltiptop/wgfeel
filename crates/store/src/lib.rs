@@ -148,29 +148,9 @@ struct WriteState<'a> {
 struct DiskSecret(Zeroizing<[u8; 32]>);
 impl<'de> Deserialize<'de> for DiskSecret {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SecretVisitor;
-        impl<'de> serde::de::Visitor<'de> for SecretVisitor {
-            type Value = DiskSecret;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("32 secret bytes")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut value = Zeroizing::new([0u8; 32]);
-                for item in value.iter_mut() {
-                    *item = sequence
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::custom("invalid secret length"))?;
-                }
-                if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::custom("invalid secret length"));
-                }
-                Ok(DiskSecret(value))
-            }
-        }
-        deserializer.deserialize_seq(SecretVisitor)
+        let mut bytes = Zeroizing::new([0; 32]);
+        <[u8; 32]>::deserialize_in_place(deserializer, &mut bytes)?;
+        Ok(Self(bytes))
     }
 }
 
@@ -184,15 +164,15 @@ struct ReadState<'a> {
     #[serde(borrow)]
     projection: &'a RawValue,
     tenant_private_keys: tenants::ReadTenants,
-    #[serde(default, deserialize_with = "egresses::present")]
+    #[serde(default, deserialize_with = "present")]
     egress_private_keys: Option<LocalEgressSecrets>,
-    #[serde(default, deserialize_with = "read_management_key")]
+    #[serde(default, deserialize_with = "present")]
     management_public_key: Option<[u8; 32]>,
 }
-fn read_management_key<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     de: D,
-) -> Result<Option<[u8; 32]>, D::Error> {
-    <[u8; 32]>::deserialize(de).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 
 impl Store {

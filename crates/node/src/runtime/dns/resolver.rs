@@ -26,38 +26,34 @@ pub(super) fn response(query: &Message, code: ResponseCode) -> Message {
 }
 
 pub(super) fn answer(
-    bytes: &[u8],
+    query: &Message,
     network: &Network,
     source: &DeviceId,
     projection: &GatewayProjection,
 ) -> Option<Message> {
-    if bytes.len() > MAX_MESSAGE {
-        return None;
-    }
-    let query = Message::from_vec(bytes).ok()?;
     if query.metadata.message_type != MessageType::Query {
         return None;
     }
     if query.metadata.op_code != OpCode::Query {
-        return Some(response(&query, ResponseCode::NotImp));
+        return Some(response(query, ResponseCode::NotImp));
     }
     if query.queries.len() != 1
         || !query.answers.is_empty()
         || !query.authorities.is_empty()
         || query.signature.is_some()
     {
-        return Some(response(&query, ResponseCode::FormErr));
+        return Some(response(query, ResponseCode::FormErr));
     }
     let question = &query.queries[0];
     if question.query_class() != DNSClass::IN {
-        return Some(response(&query, ResponseCode::Refused));
+        return Some(response(query, ResponseCode::Refused));
     }
     let zone = Name::from_ascii(format!("{DNS_ZONE}.")).ok()?;
     // zone_of compares labels, not a string suffix (evilfeel.internal is external).
     if !zone.zone_of(question.name()) {
-        return Some(response(&query, ResponseCode::Refused));
+        return Some(response(query, ResponseCode::Refused));
     }
-    let mut reply = response(&query, ResponseCode::NoError);
+    let mut reply = response(query, ResponseCode::NoError);
     reply.metadata.authoritative = true;
     let fqdn = question.name().to_ascii().to_ascii_lowercase();
     let label = fqdn.strip_suffix(&format!(".{DNS_ZONE}."));

@@ -198,12 +198,9 @@ pub(super) struct DeviceBroadcast {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetDeviceBroadcast {
-    #[serde(deserialize_with = "required_broadcast")]
+    #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(schema_with = "nullable_boolean")]
     pub broadcast: Option<bool>,
-}
-fn required_broadcast<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
-    Option::deserialize(de)
 }
 fn nullable_boolean(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"type":["boolean","null"]})
@@ -336,12 +333,9 @@ pub(super) struct ReplaceEgress<'a> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetEgressNode {
-    #[serde(deserialize_with = "required_node")]
+    #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(required)]
     pub node: Option<NodeId>,
-}
-fn required_node<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<NodeId>, D::Error> {
-    Option::deserialize(de)
 }
 #[derive(Serialize, JsonSchema)]
 pub(super) struct EgressNode {

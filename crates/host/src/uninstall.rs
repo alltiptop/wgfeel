@@ -1,6 +1,6 @@
 //! Removal is authorized by a protected installation receipt, never by scanning
 //! for familiar filenames. Receipts are retained to allow retry and later purge.
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     io::{self, IsTerminal, Read, Write},
@@ -81,20 +81,15 @@ struct Executable {
     directory: PathBuf,
     alias: PathBuf,
 }
-fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    de: D,
-) -> std::result::Result<Option<T>, D::Error> {
-    Option::deserialize(de)
-}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     version: u64,
     config_dir: PathBuf,
     state_dir: PathBuf,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "Option::deserialize")]
     executable: Option<Executable>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "Option::deserialize")]
     service: Option<Service>,
     resources: Vec<Artifact>,
 }

@@ -11,6 +11,7 @@ pub use egress_policy::*;
 mod identity;
 mod management;
 mod projection;
+mod serde_helpers;
 mod wire;
 pub use capabilities::*;
 pub use change::*;
@@ -19,6 +20,7 @@ pub use egress::*;
 pub use identity::*;
 pub use management::*;
 pub use projection::*;
+pub use serde_helpers::encode_secret_json_bounded;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_NETWORKS: usize = 150;

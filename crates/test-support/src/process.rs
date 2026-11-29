@@ -1,5 +1,5 @@
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::io::Errno;
+use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::ffi::OsString;
 use std::fmt;
@@ -289,19 +289,10 @@ impl ManagedChild {
     }
 
     fn exited(&self) -> Result<bool, ProcessError> {
-        loop {
-            match waitid(
-                WaitId::Pid(self.pid),
-                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-            ) {
-                Err(Errno::INTR) => continue,
-                result => {
-                    return result
-                        .map(|status| status.is_some())
-                        .map_err(|_| ProcessError::Io);
-                }
-            }
-        }
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        retry_on_intr(|| waitid(WaitId::Pid(self.pid), options))
+            .map(|status| status.is_some())
+            .map_err(|_| ProcessError::Io)
     }
 
     fn pump(&mut self, budget: usize) -> Result<(), ProcessError> {

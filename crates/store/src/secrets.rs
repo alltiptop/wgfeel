@@ -200,7 +200,7 @@ impl<'de> Deserialize<'de> for Tenants {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadSecrets<'a> {
-    #[serde(default, borrow, deserialize_with = "crate::management::present")]
+    #[serde(default, borrow, deserialize_with = "crate::present")]
     devices: Option<&'a RawValue>,
     tenants: Tenants,
     #[serde(default)]

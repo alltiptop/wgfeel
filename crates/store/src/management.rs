@@ -195,29 +195,16 @@ struct ReadManagement<'a> {
     service_private_key: DiskSecret,
     gateway_private_key: DiskSecret,
     admin_verifier: AdminVerifier,
-    #[serde(default, deserialize_with = "read_api")]
+    #[serde(default, deserialize_with = "crate::present")]
     api: Option<ReadApi>,
-    #[serde(default, deserialize_with = "read_rest_api")]
+    #[serde(default, deserialize_with = "crate::present")]
     rest_api: Option<RestApi>,
-    #[serde(default, deserialize_with = "read_retired")]
+    #[serde(default, deserialize_with = "crate::present")]
     retired_gateways: Option<Vec<GatewayAssignment>>,
-    #[serde(default, borrow, deserialize_with = "present")]
+    #[serde(default, borrow, deserialize_with = "crate::present")]
     secrets: Option<ReadSecrets<'a>>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "crate::present")]
     legacy_server_device_keys: Option<Vec<[u8; 32]>>,
-}
-fn read_rest_api<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RestApi>, D::Error> {
-    RestApi::deserialize(de).map(Some)
-}
-pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    de: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(de).map(Some)
-}
-fn read_retired<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<Option<Vec<GatewayAssignment>>, D::Error> {
-    Vec::<GatewayAssignment>::deserialize(de).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -227,11 +214,6 @@ struct ReadApi {
     admin_public_key: [u8; 32],
     #[serde(default)]
     endpoints: Vec<SocketAddr>,
-}
-fn read_api<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<ReadApi>, D::Error> {
-    ReadApi::deserialize(deserializer).map(Some)
 }
 
 // Secrets are encoded only at this private durable boundary.

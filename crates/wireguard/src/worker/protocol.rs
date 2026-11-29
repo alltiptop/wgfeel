@@ -169,13 +169,8 @@ pub(super) fn decode_bootstrap(
             }
             _ => return Err(ProtocolError::InvalidFrame),
         };
-        let public_key = DevicePublicKey::new(
-            cursor
-                .take(32)?
-                .try_into()
-                .map_err(|_| ProtocolError::InvalidFrame)?,
-        )
-        .map_err(|_| ProtocolError::InvalidFrame)?;
+        let public_key =
+            DevicePublicKey::new(*cursor.array()?).map_err(|_| ProtocolError::InvalidFrame)?;
         peers.push(PeerConfig { id, public_key });
     }
     if !peer_counts(&peers) {
@@ -190,13 +185,8 @@ pub(super) fn decode_bootstrap(
             let psk = match cursor.u8()? {
                 0 => None,
                 1 => Some(
-                    wgfeel_core::PresharedKey::new(
-                        cursor
-                            .take(32)?
-                            .try_into()
-                            .map_err(|_| ProtocolError::InvalidFrame)?,
-                    )
-                    .map_err(|_| ProtocolError::InvalidFrame)?,
+                    wgfeel_core::PresharedKey::new(*cursor.array()?)
+                        .map_err(|_| ProtocolError::InvalidFrame)?,
                 ),
                 _ => return Err(ProtocolError::InvalidFrame),
             };
@@ -387,13 +377,13 @@ pub(super) fn decode_request_scoped(external: bool, body: &[u8]) -> Result<Reque
                 Some(crate::PacketBytes(cursor.take(len)?.to_vec()))
             };
             let count = usize::from(cursor.u8()?);
-            if count > crate::broadcast::BATCH || cursor.remaining() != count * 6 {
+            if count > crate::broadcast::BATCH || cursor.remaining.len() != count * 6 {
                 return Err(ProtocolError::InvalidFrame);
             }
             let mut targets = Vec::with_capacity(count);
             for _ in 0..count {
                 let slot = required_peer(cursor.u16()?)?;
-                let addr = std::net::Ipv4Addr::from(<[u8; 4]>::try_from(cursor.take(4)?).unwrap());
+                let addr = std::net::Ipv4Addr::from(*cursor.array::<4>()?);
                 targets.push((slot, (!addr.is_unspecified()).then_some(addr)));
             }
             Operation::BroadcastBatch {
@@ -417,13 +407,8 @@ pub(super) fn decode_request_scoped(external: bool, body: &[u8]) -> Result<Reque
                 let name = std::str::from_utf8(cursor.take(length)?)
                     .map_err(|_| ProtocolError::InvalidFrame)?;
                 let id = PeerId::Node(NodeId::new(name).map_err(|_| ProtocolError::InvalidFrame)?);
-                let public_key = DevicePublicKey::new(
-                    cursor
-                        .take(32)?
-                        .try_into()
-                        .map_err(|_| ProtocolError::InvalidFrame)?,
-                )
-                .map_err(|_| ProtocolError::InvalidFrame)?;
+                let public_key = DevicePublicKey::new(*cursor.array()?)
+                    .map_err(|_| ProtocolError::InvalidFrame)?;
                 peers.push(PeerConfig { id, public_key });
             }
             Operation::SetServicePeers { peers }
@@ -507,7 +492,7 @@ pub(super) fn decode_reply_scoped(external: bool, body: &[u8]) -> Result<Reply, 
     let sequence = cursor.u64()?;
     let authenticated_peer = optional_peer(cursor.u16()?);
     let count = usize::from(cursor.u16()?);
-    if count > MAX_BINDINGS || count * 6 > cursor.remaining() {
+    if count > MAX_BINDINGS || count * 6 > cursor.remaining.len() {
         return Err(ProtocolError::InvalidFrame);
     }
     let mut indices = Vec::with_capacity(count);
@@ -533,7 +518,7 @@ pub(super) fn decode_reply_scoped(external: bool, body: &[u8]) -> Result<Reply, 
         })),
         4 if !external => {
             let count = usize::from(cursor.u8()?);
-            if count > crate::broadcast::BATCH || count * 4 > cursor.remaining() {
+            if count > crate::broadcast::BATCH || count * 4 > cursor.remaining.len() {
                 return Err(ProtocolError::InvalidFrame);
             }
             let mut outputs = Vec::with_capacity(count);
@@ -639,50 +624,45 @@ fn optional_peer(peer: u16) -> Option<u16> {
     (peer != NONE).then_some(peer)
 }
 struct Cursor<'a> {
-    body: &'a [u8],
-    position: usize,
+    remaining: &'a [u8],
 }
 impl<'a> Cursor<'a> {
     fn new(body: &'a [u8], tag: u8) -> Result<Self, ProtocolError> {
-        if body.len() > MAX_FRAME_BYTES || !body.starts_with(&[1, tag]) {
+        if body.len() > MAX_FRAME_BYTES {
             return Err(ProtocolError::InvalidFrame);
         }
-        Ok(Self { body, position: 2 })
-    }
-    fn remaining(&self) -> usize {
-        self.body.len() - self.position
+        let remaining = body
+            .strip_prefix(&[1, tag])
+            .ok_or(ProtocolError::InvalidFrame)?;
+        Ok(Self { remaining })
     }
     fn take(&mut self, size: usize) -> Result<&'a [u8], ProtocolError> {
-        if size > self.remaining() {
-            return Err(ProtocolError::InvalidFrame);
-        }
-        let start = self.position;
-        self.position += size;
-        Ok(&self.body[start..self.position])
+        self.remaining
+            .split_off(..size)
+            .ok_or(ProtocolError::InvalidFrame)
+    }
+    fn array<const N: usize>(&mut self) -> Result<&'a [u8; N], ProtocolError> {
+        let (bytes, rest) = self
+            .remaining
+            .split_first_chunk()
+            .ok_or(ProtocolError::InvalidFrame)?;
+        self.remaining = rest;
+        Ok(bytes)
     }
     fn u8(&mut self) -> Result<u8, ProtocolError> {
-        Ok(self.take(1)?[0])
+        self.remaining
+            .split_off_first()
+            .copied()
+            .ok_or(ProtocolError::InvalidFrame)
     }
     fn u16(&mut self) -> Result<u16, ProtocolError> {
-        Ok(u16::from_le_bytes(
-            self.take(2)?
-                .try_into()
-                .map_err(|_| ProtocolError::InvalidFrame)?,
-        ))
+        Ok(u16::from_le_bytes(*self.array()?))
     }
     fn u32(&mut self) -> Result<u32, ProtocolError> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?
-                .try_into()
-                .map_err(|_| ProtocolError::InvalidFrame)?,
-        ))
+        Ok(u32::from_le_bytes(*self.array()?))
     }
     fn u64(&mut self) -> Result<u64, ProtocolError> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?
-                .try_into()
-                .map_err(|_| ProtocolError::InvalidFrame)?,
-        ))
+        Ok(u64::from_le_bytes(*self.array()?))
     }
     fn packet(&mut self, maximum: usize) -> Result<Vec<u8>, ProtocolError> {
         let size = usize::from(self.u16()?);
@@ -692,7 +672,7 @@ impl<'a> Cursor<'a> {
         Ok(self.take(size)?.to_vec())
     }
     fn finish(self) -> Result<(), ProtocolError> {
-        if self.position == self.body.len() {
+        if self.remaining.is_empty() {
             Ok(())
         } else {
             Err(ProtocolError::InvalidFrame)

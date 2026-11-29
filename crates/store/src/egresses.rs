@@ -1,7 +1,7 @@
 //! Private provider keys in the authoritative snapshot.
 use crate::{DiskSecret, StoreError};
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
-use serde::{Deserialize, Serialize, ser::SerializeSeq};
+use serde::{Deserialize, Serialize};
 use wgfeel_core::{
     DevicePublicKey, DomainError, EgressId, EgressPrivateKey, EgressProfile, MAX_EGRESSES,
     PresharedKey,
@@ -149,15 +149,11 @@ impl Serialize for WriteEgressSecrets<'_> {
             private_key: &'a [u8; 32],
             preshared_key: Option<&'a [u8; 32]>,
         }
-        let mut seq = se.serialize_seq(Some(self.0.0.len()))?;
-        for (id, keys) in &self.0.0 {
-            seq.serialize_element(&Entry {
-                id,
-                private_key: keys.private.expose_bytes(),
-                preshared_key: keys.preshared.as_ref().map(PresharedKey::expose_bytes),
-            })?;
-        }
-        seq.end()
+        se.collect_seq(self.0.0.iter().map(|(id, keys)| Entry {
+            id,
+            private_key: keys.private.expose_bytes(),
+            preshared_key: keys.preshared.as_ref().map(PresharedKey::expose_bytes),
+        }))
     }
 }
 impl<'de> Deserialize<'de> for EgressSecrets {
@@ -217,9 +213,4 @@ impl LocalEgressSecrets {
     pub fn validate(&self, projection: &wgfeel_core::GatewayProjection) -> Result<(), StoreError> {
         self.0.validate(projection.owned_egresses())
     }
-}
-pub(crate) fn present<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<Option<LocalEgressSecrets>, D::Error> {
-    LocalEgressSecrets::deserialize(de).map(Some)
 }
