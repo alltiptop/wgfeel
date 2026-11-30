@@ -1,0 +1,29 @@
+x-lab: &lab
+  image: ${WGFEEL_E2E_IMAGE:?set by the stand binary}
+  pull_policy: never
+  user: "1000:1000"
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges]
+  networks: [lab]
+  cpus: 1.0
+  mem_limit: 1g
+
+services:
+  main:
+    <<: *lab
+    command: ["node", "main"]
+  entry-a:
+    <<: *lab
+    command: ["node", "entry-a"]
+  entry-b:
+    <<: *lab
+    command: ["node", "entry-b"]
+  clients:
+    <<: *lab
+    command: ["idle"]
+    cpus: 2.0
+
+networks:
+  lab:
+    internal: true
+    driver: bridge

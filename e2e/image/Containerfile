@@ -1,0 +1,6 @@
+FROM docker.io/library/archlinux:base
+RUN pacman -Syu --noconfirm --needed curl jq wireguard-tools wireproxy darkhttpd \
+ && pacman -Scc --noconfirm \
+ && mkdir -p /bus/main /bus/entry-a /bus/entry-b \
+ && chown -R 1000:1000 /bus
+USER 1000:1000
