@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "seed": "wgfeel-public-e2e-v1",
+  "networks": 2,
+  "devices_per_network": 2,
+  "active_networks": 2,
+  "rounds": 20,
+  "interval_ms": 100
+}
